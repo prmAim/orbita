@@ -43,8 +43,11 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
           new Security("[ТЕСТ] MAGN", new BigDecimal("750")),
           new Security("[ТЕСТ] ALRS", new BigDecimal("800")));
 
+  public static final Security CNY_RUB = new Security("[ТЕСТ] CNY/RUB", new BigDecimal("12.34"));
+  private final List<Security> instruments;
+
   public List<Security> securities() {
-    return SECURITIES;
+    return instruments;
   }
 
   public record Rpc(String method, Object request, String remoteAddress, Instant receivedAt) {}
@@ -96,11 +99,17 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
 
   public static WholeChainBrokerSimulator open(Path certificateDirectory) throws Exception {
     Files.createDirectories(certificateDirectory);
-    return new WholeChainBrokerSimulator(certificateDirectory);
+    return new WholeChainBrokerSimulator(certificateDirectory, SECURITIES);
   }
 
-  private WholeChainBrokerSimulator(Path directory) throws Exception {
-    for (var security : SECURITIES) resources.put(security.id(), new Resources());
+  public static WholeChainBrokerSimulator currencyPair(Path directory) throws Exception {
+    Files.createDirectories(directory);
+    return new WholeChainBrokerSimulator(directory, List.of(CNY_RUB));
+  }
+
+  private WholeChainBrokerSimulator(Path directory, List<Security> instruments) throws Exception {
+    this.instruments = instruments;
+    for (var security : instruments) resources.put(security.id(), new Resources());
     capitals.put(SOURCE, new BigDecimal("10000"));
     capitals.put(MIRROR, new BigDecimal("10000"));
     var interceptor =
@@ -201,7 +210,7 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
         "synthetic localhost whole-chain fixture",
         Set.of(SOURCE, MIRROR),
         MIRROR,
-        SECURITIES.stream().map(Security::id).collect(java.util.stream.Collectors.toSet()),
+        instruments.stream().map(Security::id).collect(java.util.stream.Collectors.toSet()),
         "RUB",
         expiresAt,
         true,
@@ -664,7 +673,7 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
   }
 
   private Security security(String id) {
-    return SECURITIES.stream()
+    return instruments.stream()
         .filter(s -> s.id().equals(id))
         .findFirst()
         .orElseThrow(
@@ -673,7 +682,7 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
   }
 
   private BigDecimal securitiesValue(String account) {
-    return SECURITIES.stream()
+    return instruments.stream()
         .map(s -> s.price().multiply(BigDecimal.valueOf(pieces(s.id(), position(account, s.id())))))
         .reduce(BigDecimal.ZERO, BigDecimal::add);
   }
@@ -795,8 +804,12 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
                         .setName("Синтетическая бумага " + request.getId())
                         .setLot(lotSize(request.getId()))
                         .setCurrency("rub")
-                        .setInstrumentType("share")
-                        .setInstrumentKind(InstrumentType.INSTRUMENT_TYPE_SHARE)
+                        .setInstrumentType(
+                            request.getId().equals(CNY_RUB.id()) ? "currency" : "share")
+                        .setInstrumentKind(
+                            request.getId().equals(CNY_RUB.id())
+                                ? InstrumentType.INSTRUMENT_TYPE_CURRENCY
+                                : InstrumentType.INSTRUMENT_TYPE_SHARE)
                         .setBuyAvailableFlag(true)
                         .setSellAvailableFlag(true)
                         .setApiTradeAvailableFlag(true)
@@ -820,13 +833,13 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
                   .setTotalAmountShares(money(shares))
                   .setTotalAmountCurrencies(
                       money(capitals.get(request.getAccountId()).subtract(shares)));
-          for (var security : SECURITIES) {
+          for (var security : instruments) {
             long lots = position(request.getAccountId(), security.id());
             if (lots != 0)
               portfolio.addPositions(
                   PortfolioPosition.newBuilder()
                       .setInstrumentUid(security.id())
-                      .setInstrumentType("share")
+                      .setInstrumentType(security.equals(CNY_RUB) ? "currency" : "share")
                       .setQuantity(
                           TInvestBrokerGateway.quotation(
                               BigDecimal.valueOf(pieces(security.id(), lots))))
@@ -846,7 +859,7 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
                 .addBlocked(money(new BigDecimal("100")))
                 .addMoney(currencyMoney("usd", new BigDecimal("5")))
                 .addBlocked(currencyMoney("usd", BigDecimal.ONE));
-          for (var security : SECURITIES) {
+          for (var security : instruments) {
             long pieces = pieces(security.id(), position(request.getAccountId(), security.id()));
             if (pieces != 0)
               result.addSecurities(
