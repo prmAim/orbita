@@ -1,0 +1,271 @@
+{
+  "asset": {
+    "id": "instrument/1",
+    "instrumentId": "instrument/1",
+    "ticker": "SYN",
+    "name": "Синтетический актив",
+    "state": "READY",
+    "reason": null,
+    "journalId": null,
+    "copiedLots": null,
+    "manualLots": null,
+    "brokerLots": "9007199254740993",
+    "lastExecutionAt": null,
+    "lastExecutionId": null,
+    "lastOrderId": null,
+    "executionPrice": {
+      "value": null,
+      "currency": null,
+      "unit": null,
+      "status": "NO_EXECUTIONS",
+      "reason": null
+    },
+    "updatedAt": "2026-11-28T10:20:30.123456Z",
+    "complete": false
+  },
+  "order": {
+    "id": "intent:1",
+    "brokerOrderId": null,
+    "requestId": "request/1",
+    "instrumentId": "instrument/1",
+    "ticker": "SYN",
+    "name": "Синтетический актив",
+    "side": "BUY",
+    "lots": "3",
+    "executedLots": "1",
+    "remainingLots": "2",
+    "type": "LIMIT",
+    "createdAt": null,
+    "timeSemantics": "Local submission attempt time",
+    "limitPrice": null,
+    "status": "UNKNOWN",
+    "origin": "ORBITA",
+    "cancellationPending": false,
+    "sourceExecutionIds": [
+      "source/1"
+    ],
+    "fills": [
+      {
+        "id": "fill:сделка/1+=",
+        "orderId": null,
+        "tradeId": "сделка/1+=",
+        "instrumentId": "instrument/1",
+        "side": "BUY",
+        "lots": "1.000000000",
+        "price": {
+          "value": "9007199254740993.123456789",
+          "currency": "RUB",
+          "unit": "currency per instrument unit",
+          "status": "CONFIRMED",
+          "reason": null
+        },
+        "executedAt": "2026-11-28T10:20:30.123456000Z",
+        "commission": null,
+        "provenance": "Synthetic contract",
+        "complete": true
+      }
+    ],
+    "executionPrice": {
+      "value": "9007199254740993.123456789",
+      "currency": "RUB",
+      "unit": "currency per instrument unit",
+      "status": "CONFIRMED",
+      "reason": null
+    },
+    "updatedAt": "2026-11-28T10:20:30.123456Z",
+    "complete": false,
+    "reason": null
+  },
+  "operation": {
+    "id": "source:1",
+    "sourceExecutionId": "source/1",
+    "instrumentId": "instrument/1",
+    "ticker": "SYN",
+    "name": "Синтетический актив",
+    "side": "BUY",
+    "time": null,
+    "timeSemantics": "Source execution time",
+    "sourceLots": "3",
+    "coefficient": "0.33333333333333333333333333333333333333333333333333",
+    "targetLots": "1",
+    "executedLots": "1",
+    "skippedLots": "0",
+    "result": "MIXED",
+    "reason": null,
+    "journalId": null,
+    "origin": "ORBITA",
+    "orderIds": [
+      "intent:1"
+    ],
+    "fills": [
+      {
+        "id": "fill:сделка/1+=",
+        "orderId": null,
+        "tradeId": "сделка/1+=",
+        "instrumentId": "instrument/1",
+        "side": "BUY",
+        "lots": "1.000000000",
+        "price": {
+          "value": "9007199254740993.123456789",
+          "currency": "RUB",
+          "unit": "currency per instrument unit",
+          "status": "CONFIRMED",
+          "reason": null
+        },
+        "executedAt": "2026-11-28T10:20:30.123456000Z",
+        "commission": null,
+        "provenance": "Synthetic contract",
+        "complete": true
+      }
+    ],
+    "lastExecutionAt": "2026-11-28T10:20:30.123456000Z",
+    "executionPrice": {
+      "value": "9007199254740993.123456789",
+      "currency": "RUB",
+      "unit": "currency per instrument unit",
+      "status": "CONFIRMED",
+      "reason": null
+    },
+    "complete": false
+  },
+  "fill": {
+    "id": "fill:сделка/1+=",
+    "orderId": null,
+    "tradeId": "сделка/1+=",
+    "instrumentId": "instrument/1",
+    "side": "BUY",
+    "lots": "1.000000000",
+    "price": {
+      "value": "9007199254740993.123456789",
+      "currency": "RUB",
+      "unit": "currency per instrument unit",
+      "status": "CONFIRMED",
+      "reason": null
+    },
+    "executedAt": "2026-11-28T10:20:30.123456000Z",
+    "commission": null,
+    "provenance": "Synthetic contract",
+    "complete": true
+  },
+  "freshness": {
+    "assets": {
+      "status": "NEVER",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "from": null,
+      "through": null,
+      "complete": false,
+      "detail": "No broker observation"
+    },
+    "orders": {
+      "status": "NEVER",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "from": null,
+      "through": null,
+      "complete": false,
+      "detail": "No broker observation"
+    },
+    "history": {
+      "status": "NEVER",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "from": null,
+      "through": null,
+      "complete": false,
+      "detail": "No broker observation"
+    },
+    "cash": {
+      "status": "NEVER",
+      "lastAttemptAt": null,
+      "lastSuccessAt": null,
+      "from": null,
+      "through": null,
+      "complete": false,
+      "detail": "No broker observation"
+    }
+  },
+  "cash": {
+    "currency": "RUB",
+    "total": "9007199254740993.000000001",
+    "available": "0",
+    "blocked": null,
+    "reportedMoney": null,
+    "bankAt": "2026-11-28T10:20:30.000Z",
+    "source": "Synthetic",
+    "limitation": null,
+    "updatedAt": "2026-11-28T10:20:30.123456Z",
+    "freshness": "UNCONFIRMED"
+  },
+  "journal": {
+    "id": 9007199254740991,
+    "occurredAt": "2026-11-28T10:20:30.123456Z",
+    "category": "SKIP",
+    "instrument": null,
+    "detail": "Причина"
+  },
+  "instrument": {
+    "instrumentId": "instrument/1",
+    "paused": false,
+    "waiting": true,
+    "reconciled": false,
+    "reason": null
+  },
+  "shadow": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "executionId": "source/1",
+    "algorithmVersion": "version",
+    "side": "BUY",
+    "checkedAt": "2026-11-28T10:20:30.123456Z",
+    "executionMatches": true,
+    "calculationMatches": false,
+    "detail": "Synthetic",
+    "replayContribution": 1.25,
+    "replayNewLots": null
+  },
+  "notification": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "category": "SKIP",
+    "instrument": null,
+    "text": "Текст",
+    "status": "PENDING",
+    "automaticFailures": 2,
+    "nextAttemptAt": "2026-11-28T10:20:30.123456Z",
+    "telegramBlockUntil": null,
+    "lastResult": null,
+    "resolvedAt": null,
+    "resolutionText": null,
+    "resolutionCategory": null,
+    "retryAnnotatedNotificationOnCompletion": false
+  },
+  "attempt": {
+    "id": "00000000-0000-0000-0000-000000000002",
+    "kind": "MANUAL",
+    "startedAt": "2026-11-28T10:20:30.123456Z",
+    "completedAt": null,
+    "result": "UNKNOWN",
+    "detail": null,
+    "payload": "Текст"
+  },
+  "manifest": {
+    "formatVersion": 1,
+    "executionId": "source/1",
+    "algorithmVersion": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "journalBoundary": 21,
+    "journalHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "settingsHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "executionHash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "calculationHash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "recordedAt": "2026-11-28T10:20:30.123456Z"
+  },
+  "verification": {
+    "id": "00000000-0000-0000-0000-000000000003",
+    "checkedAt": "2026-11-28T10:20:30.123456Z",
+    "manifestHash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "journalMatches": true,
+    "settingsMatches": true,
+    "executionMatches": false,
+    "calculationMatches": false,
+    "detail": "Synthetic"
+  }
+}

@@ -233,7 +233,7 @@ def check(args):
         if os.name == "nt"
         else f"JAVA_HOME={quote(env.java_home)} "
     )
-    print(f"VERIFY (run separately; frontend must be built first):\n{prefix}{command}")
+    print(f"VERIFY (run separately; backend build is independent):\n{prefix}{command}")
     print(
         "PASS preflight; dependency cache completeness and integration acceptance NOT_RUN"
     )

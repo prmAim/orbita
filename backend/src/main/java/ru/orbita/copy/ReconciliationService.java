@@ -1,6 +1,5 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.EntityManager;
 import java.math.BigDecimal;
 import java.util.*;
 import org.springframework.beans.factory.ObjectProvider;
@@ -16,19 +15,19 @@ import ru.orbita.control.*;
  */
 @Service
 public class ReconciliationService {
-  private final EntityManager em;
+  private final ReconciliationRepository repository;
   private final TransactionTemplate tx;
   private final ControlService control;
   private final ObjectProvider<BrokerGateway> gateways;
   private final OrbitaProperties properties;
 
   public ReconciliationService(
-      EntityManager em,
+      ReconciliationRepository repository,
       TransactionTemplate tx,
       ControlService control,
       ObjectProvider<BrokerGateway> gateways,
       OrbitaProperties properties) {
-    this.em = em;
+    this.repository = repository;
     this.tx = tx;
     this.control = control;
     this.gateways = gateways;
@@ -39,13 +38,7 @@ public class ReconciliationService {
     var gateway = gateways.getIfAvailable();
     if (gateway == null || !properties.accountsConfigured()) return false;
     // Only attempts already independently terminal before these position reads can be cleared.
-    var acceptanceCandidates =
-        tx.execute(
-            _ ->
-                em.createQuery(
-                        "select i.id from CopyIntent i where i.acceptanceAttempt=true and i.acceptanceReconciled=false and i.status='FINAL' and i.acceptanceOrderReconciled=true and i.actualCommission is not null",
-                        UUID.class)
-                    .getResultList());
+    var acceptanceCandidates = tx.execute(_ -> repository.acceptanceCandidates());
     PositionEvidence source, mirror;
     try {
       source = gateway.positions(properties.sourceAccount());
@@ -65,24 +58,12 @@ public class ReconciliationService {
     Map<String, BigDecimal> sourceLots =
         tx.execute(
             _ -> {
-              Map<String, BigDecimal> result = new HashMap<>();
-              for (var e :
-                  em.createQuery("from SourceExecutionEntity", SourceExecutionEntity.class)
-                      .getResultList())
-                result.merge(
-                    e.instrumentId,
-                    e.lots.multiply(BigDecimal.valueOf("BUY".equals(e.side) ? 1 : -1)),
-                    BigDecimal::add);
-              return result;
+              return PositionReconciliationRules.sourceLots(repository.sourceExecutions());
             });
     Map<String, Long> mirrorLots =
         tx.execute(
             _ -> {
-              Map<String, Long> result = new HashMap<>();
-              for (var p :
-                  em.createQuery("from MirrorPosition", MirrorPosition.class).getResultList())
-                result.put(p.instrumentId, p.copiedLots + p.manualLots);
-              return result;
+              return PositionReconciliationRules.mirrorLots(repository.positions());
             });
     Set<String> instruments = new HashSet<>(sourceLots.keySet());
     instruments.addAll(mirrorLots.keySet());
@@ -117,21 +98,17 @@ public class ReconciliationService {
         all = false;
         continue;
       }
-      BigDecimal bankSource = pieces(source, id), bankMirror = pieces(mirror, id);
+      BigDecimal bankSource = PositionReconciliationRules.pieces(source, id),
+          bankMirror = PositionReconciliationRules.pieces(mirror, id);
       boolean inventoryQualified =
-          source.positions().stream()
-                  .filter(p -> p.instrumentId().equals(id))
-                  .allMatch(Position::availabilityQualified)
-              && mirror.positions().stream()
-                  .filter(p -> p.instrumentId().equals(id))
-                  .allMatch(Position::availabilityQualified);
+          PositionReconciliationRules.inventoryQualified(source, mirror, id);
       tx.executeWithoutResult(
           _ -> {
             control.gate();
-            var p = em.find(MirrorPosition.class, id);
+            var p = repository.position(id);
             if (p == null) {
               p = new MirrorPosition(id);
-              em.persist(p);
+              repository.addPosition(p);
             }
             p.brokerLots =
                 bankMirror.divide(
@@ -155,15 +132,7 @@ public class ReconciliationService {
       BigDecimal expectedMirror =
           BigDecimal.valueOf(mirrorLots.getOrDefault(id, 0L))
               .multiply(BigDecimal.valueOf(instrument.lotSize()));
-      boolean active =
-          tx.execute(
-                  _ ->
-                      em.createQuery(
-                              "select count(i) from CopyIntent i where i.instrumentId=:id and i.status in ('SEND_STARTED','ACTIVE','UNKNOWN','CANCEL_STARTED')",
-                              Long.class)
-                          .setParameter("id", id)
-                          .getSingleResult())
-              > 0;
+      boolean active = tx.execute(_ -> repository.activeIntents(id)) > 0;
       boolean matches =
           expectedMirror.compareTo(bankMirror) == 0 && expectedSource.compareTo(bankSource) == 0;
       if (active && !matches) {
@@ -196,7 +165,7 @@ public class ReconciliationService {
           _ -> {
             control.gate();
             for (UUID id : acceptanceCandidates) {
-              var attempt = em.find(CopyIntent.class, id);
+              var attempt = repository.intent(id);
               if (attempt == null
                   || !"FINAL".equals(attempt.status)
                   || !attempt.acceptanceOrderReconciled
@@ -209,12 +178,5 @@ public class ReconciliationService {
           });
     }
     return all;
-  }
-
-  private static BigDecimal pieces(PositionEvidence evidence, String id) {
-    return evidence.positions().stream()
-        .filter(p -> p.instrumentId().equals(id))
-        .map(Position::totalPieces)
-        .reduce(BigDecimal.ZERO, BigDecimal::add);
   }
 }

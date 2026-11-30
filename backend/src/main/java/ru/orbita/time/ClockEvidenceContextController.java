@@ -3,6 +3,7 @@ package ru.orbita.time;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
+import ru.orbita.time.api.dto.ClockContextResponse;
 
 /**
  * Authenticated local context for an external collector; this endpoint never qualifies the host.
@@ -21,7 +22,7 @@ public class ClockEvidenceContextController {
   }
 
   @GetMapping("/api/clock/context")
-  public QualifiedClockEvidenceFile.Context context() {
-    return evidence.context();
+  public ClockContextResponse context() {
+    return ClockContextResponse.from(evidence.context());
   }
 }

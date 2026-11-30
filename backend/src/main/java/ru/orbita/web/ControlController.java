@@ -1,18 +1,15 @@
 package ru.orbita.web;
 
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.DecimalMin;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
-import java.math.BigDecimal;
 import java.util.List;
 import org.springframework.web.bind.annotation.*;
 import ru.orbita.control.ControlService;
+import ru.orbita.control.api.dto.*;
 import ru.orbita.copy.AcceptanceService;
 import ru.orbita.copy.CopyService;
-import ru.orbita.copy.ShadowCheck;
-import ru.orbita.journal.JournalEntry;
+import ru.orbita.copy.api.dto.*;
+import ru.orbita.journal.api.dto.JournalResponse;
 
 @RestController
 @RequestMapping("/api")
@@ -43,8 +40,8 @@ final class ControlController {
   }
 
   @GetMapping("/acceptance/checks")
-  List<ShadowCheck.View> acceptance() {
-    return acceptance.checks();
+  List<ShadowCheckResponse> acceptance() {
+    return acceptance.checks().stream().map(ShadowCheckResponse::from).toList();
   }
 
   @GetMapping("/status")
@@ -53,15 +50,15 @@ final class ControlController {
   }
 
   @GetMapping("/instruments")
-  List<ControlService.InstrumentStatus> instruments() {
-    return control.instruments();
+  List<InstrumentResponse> instruments() {
+    return control.instruments().stream().map(InstrumentResponse::from).toList();
   }
 
   @GetMapping("/journal")
-  List<JournalEntry.View> journal(
+  List<JournalResponse> journal(
       @RequestParam(defaultValue = "0") long before,
       @RequestParam(defaultValue = "100") int limit) {
-    return copies.journal(before, limit);
+    return copies.journal(before, limit).stream().map(JournalResponse::from).toList();
   }
 
   @PostMapping("/control/start")
@@ -80,7 +77,7 @@ final class ControlController {
   }
 
   @PostMapping("/control/permit")
-  StatusResponse permit(@Valid @RequestBody Permit request) {
+  StatusResponse permit(@Valid @RequestBody PermitRequest request) {
     return StatusResponse.from(control.issuePermit(request.rubLimit()));
   }
 
@@ -95,7 +92,8 @@ final class ControlController {
   }
 
   @PostMapping("/instruments/{id}/pause")
-  void pause(@PathVariable @Size(max = 200) String id, @Valid @RequestBody Reason reason) {
+  void pause(
+      @PathVariable @Size(max = 200) String id, @Valid @RequestBody PauseInstrumentRequest reason) {
     control.pauseInstrument(id, reason.text());
   }
 
@@ -103,16 +101,4 @@ final class ControlController {
   void resume(@PathVariable @Size(max = 200) String id) {
     control.resumeInstrument(id);
   }
-
-  record Permit(@NotNull @DecimalMin(value = "0", inclusive = false) BigDecimal rubLimit) {}
-
-  record Reason(@NotBlank @Size(max = 1000) String text) {}
-
-  record PositionResponse(
-      String instrumentId,
-      long copiedLots,
-      long manualLots,
-      String brokerLots,
-      java.time.Instant brokerReadAt,
-      boolean brokerInventoryQualified) {}
 }

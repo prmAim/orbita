@@ -168,6 +168,15 @@ class AccountReadIT {
     assertThat(get(client, "/api/account/orders").statusCode()).isEqualTo(401);
     credentials.replace("synthetic-account-read-password".toCharArray());
     login(client, "synthetic-account-read-password");
+    // Compare the HTTP boundary with the original service wire model on real PostgreSQL data.
+    var mapper = JsonMapper.builder().build();
+    for (String section : List.of("assets", "orders", "operations")) {
+      var expected = reads.page(section, AccountQuery.defaults());
+      var actual = get(client, "/api/account/" + section);
+      assertThat(actual.statusCode()).isEqualTo(200);
+      assertThat(mapper.readTree(actual.body()))
+          .isEqualTo(mapper.readTree(mapper.writeValueAsString(expected)));
+    }
     var response = get(client, "/api/account/orders");
     assertThat(response.statusCode()).isEqualTo(200);
     var json = JsonMapper.builder().build().readTree(response.body());

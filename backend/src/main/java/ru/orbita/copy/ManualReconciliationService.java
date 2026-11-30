@@ -1,6 +1,5 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.*;
 import java.time.Clock;
 import java.util.*;
 import org.springframework.beans.factory.ObjectProvider;
@@ -16,7 +15,7 @@ import ru.orbita.journal.JournalEntry;
  */
 @Service
 public class ManualReconciliationService {
-  private final EntityManager em;
+  private final ManualReconciliationRepository repository;
   private final TransactionTemplate tx;
   private final ControlService control;
   private final ObjectProvider<BrokerGateway> gateways;
@@ -24,13 +23,13 @@ public class ManualReconciliationService {
   private final Clock clock;
 
   public ManualReconciliationService(
-      EntityManager em,
+      ManualReconciliationRepository repository,
       TransactionTemplate tx,
       ControlService control,
       ObjectProvider<BrokerGateway> gateways,
       OrbitaProperties properties,
       Clock clock) {
-    this.em = em;
+    this.repository = repository;
     this.tx = tx;
     this.control = control;
     this.gateways = gateways;
@@ -64,22 +63,10 @@ public class ManualReconciliationService {
           _ -> {
             control.gate();
             String id = CopyService.key(trade.accountId(), trade.tradeId());
-            if (em.find(MirrorTradeReceipt.class, id) != null) return;
-            boolean program =
-                em.createQuery(
-                            "select count(f) from BrokerFillEntity f where f.tradeId=:trade",
-                            Long.class)
-                        .setParameter("trade", trade.tradeId())
-                        .getSingleResult()
-                    > 0;
+            if (repository.receipt(id) != null) return;
+            boolean program = repository.recordedFills(trade.tradeId()) > 0;
             if (program) return;
-            boolean unresolved =
-                em.createQuery(
-                            "select count(i) from CopyIntent i where i.instrumentId=:instrument and i.status in ('SEND_STARTED','ACTIVE','UNKNOWN','CANCEL_STARTED')",
-                            Long.class)
-                        .setParameter("instrument", trade.instrumentId())
-                        .getSingleResult()
-                    > 0;
+            boolean unresolved = repository.unresolvedIntents(trade.instrumentId()) > 0;
             if (unresolved) return;
             long lots;
             try {
@@ -88,11 +75,10 @@ public class ManualReconciliationService {
               return;
             }
             if (lots <= 0) return;
-            MirrorPosition position =
-                em.find(MirrorPosition.class, trade.instrumentId(), LockModeType.PESSIMISTIC_WRITE);
+            MirrorPosition position = repository.lockPosition(trade.instrumentId());
             if (position == null) {
               position = new MirrorPosition(trade.instrumentId());
-              em.persist(position);
+              repository.addPosition(position);
             }
             var receipt = new MirrorTradeReceipt();
             receipt.id = id;
@@ -100,20 +86,15 @@ public class ManualReconciliationService {
             receipt.side = trade.side().name();
             receipt.lots = lots;
             receipt.executedAt = trade.executedAt();
-            if (trade.side() == BrokerGateway.Side.BUY) {
-              position.manualLots = Math.addExact(position.manualLots, lots);
-              receipt.manualLotsApplied = lots;
-            } else {
-              long manual = Math.min(position.manualLots, lots), copied = lots - manual;
-              if (copied > position.copiedLots) return;
-              if (copied > 0) receipt.sourceCycleId = singleOutstandingCycle(trade.instrumentId());
-              position.manualLots -= manual;
-              position.copiedLots -= copied;
-              receipt.manualLotsApplied = -manual;
-              receipt.copiedLotsApplied = -copied;
-            }
-            em.persist(receipt);
-            em.persist(
+            var allocation =
+                ManualPositionRules.allocation(
+                    position, trade.side() == BrokerGateway.Side.BUY, lots);
+            if (allocation == null) return;
+            if (allocation.copiedDelta() < 0)
+              receipt.sourceCycleId = singleOutstandingCycle(trade.instrumentId());
+            allocation.apply(position, receipt);
+            repository.addReceipt(receipt);
+            repository.appendJournal(
                 new JournalEntry(
                     clock.instant(),
                     "MANUAL_TRADE_RECONCILED",
@@ -136,42 +117,14 @@ public class ManualReconciliationService {
   private String singleOutstandingCycle(String instrument) {
     Map<String, String> cycles;
     try {
-      cycles =
-          SourceCycles.map(
-              em.createQuery(
-                      "from SourceExecutionEntity where instrumentId=:instrument and executedAt is not null order by executedAt,id",
-                      SourceExecutionEntity.class)
-                  .setParameter("instrument", instrument)
-                  .getResultList());
+      cycles = SourceCycles.map(repository.orderedExecutions(instrument));
     } catch (SourceCycles.UnprovenHistory unproven) {
       return null;
     }
-    var outstanding = new HashMap<String, Long>();
-    for (var intent :
-        em.createQuery(
-                "from CopyIntent where instrumentId=:instrument and executedLots>0",
-                CopyIntent.class)
-            .setParameter("instrument", instrument)
-            .getResultList()) {
-      String cycle = cycles.get(intent.executionId);
-      if (cycle == null) return null;
-      outstanding.merge(
-          cycle, intent.executedLots * ("BUY".equals(intent.side) ? 1 : -1), Long::sum);
-    }
-    for (var receipt :
-        em.createQuery(
-                "from MirrorTradeReceipt where instrumentId=:instrument and copiedLotsApplied<>0",
-                MirrorTradeReceipt.class)
-            .setParameter("instrument", instrument)
-            .getResultList()) {
-      if (receipt.sourceCycleId == null) return null;
-      outstanding.merge(receipt.sourceCycleId, receipt.copiedLotsApplied, Long::sum);
-    }
-    var positive =
-        outstanding.entrySet().stream()
-            .filter(e -> e.getValue() > 0)
-            .map(Map.Entry::getKey)
-            .toList();
-    return positive.size() == 1 ? positive.getFirst() : null;
+    var outstanding =
+        ManualPositionRules.outstanding(cycles, repository.executedIntents(instrument));
+    if (outstanding == null) return null;
+    return ManualPositionRules.singleOutstandingCycle(
+        outstanding, repository.copiedHoldingReceipts(instrument));
   }
 }

@@ -33,6 +33,72 @@ class OrderEvidenceIT {
   @Autowired ru.orbita.runtime.ApplicationReadiness readiness;
   @Autowired ReconciliationService reconciliation;
   @Autowired PositionRecoveryService recovery;
+  @Autowired org.springframework.transaction.support.TransactionTemplate tx;
+
+  @Test
+  void receiptSurvivesOuterRollbackWhileApplicationReasonAndLinkRollBack() {
+    var request = send(3);
+    var terminal = state(request, OrderStatus.CANCELLED, 0, 0, 3, null);
+    long before = evidenceJournal.highWater();
+    long linksBefore = count("ORDER_TRADE_LINK");
+    long sequence =
+        tx.execute(
+            status -> {
+              long receipt = evidenceJournal.receive(terminal, false);
+              evidenceJournal.rememberLink(receipt, terminal);
+              evidenceJournal.invalidateReason(
+                  request,
+                  terminal.status(),
+                  "synthetic rollback",
+                  evidenceJournal.history(request));
+              evidenceJournal.markApplied(receipt, request.instrumentId());
+              assertThat(evidenceJournal.applied(receipt)).isTrue();
+              assertThat(evidenceJournal.latestReason(request.requestId())).isPresent();
+              status.setRollbackOnly();
+              return receipt;
+            });
+    assertThat(sequence).isGreaterThan(before);
+    assertThat(evidenceJournal.pending(before, sequence))
+        .singleElement()
+        .satisfies(
+            p -> {
+              assertThat(p.sequence()).isEqualTo(sequence);
+              assertThat(p.evidence().requestId()).isEqualTo(request.requestId());
+            });
+    boolean applied = tx.execute(_ -> evidenceJournal.applied(sequence));
+    assertThat(applied).isFalse();
+    assertThat(evidenceJournal.latestReason(request.requestId())).isEmpty();
+    assertThat(count("ORDER_TRADE_LINK")).isEqualTo(linksBefore);
+    trading.replayOrderEvidence();
+    trading.replayOrderEvidence();
+    assertThat(evidenceJournal.pending(before, sequence)).isEmpty();
+    assertThat(copies.intents())
+        .singleElement()
+        .satisfies(i -> assertThat(i.status()).isEqualTo("FINAL"));
+    assertThat(count("NOTIFICATION_ORDER_FINAL_SKIP")).isOne();
+    assertThat(broker.posts).isOne();
+  }
+
+  @Test
+  void sourceArrivalRollsBackWithCallerAndKeepsFirstQualifiedWindowOnRedelivery() {
+    var at = clock.instant();
+    var first =
+        new ru.orbita.broker.SourceFeedJournal.TimeWindow(at.minusSeconds(1), at.plusSeconds(1));
+    var later =
+        new ru.orbita.broker.SourceFeedJournal.TimeWindow(at.plusSeconds(9), at.plusSeconds(11));
+    tx.executeWithoutResult(
+        status -> {
+          assertThat(feed.firstReceived("source", "arrival-rollback", at, first)).isEqualTo(at);
+          assertThat(feed.receiptTimeWindow("source", "arrival-rollback")).contains(first);
+          status.setRollbackOnly();
+        });
+    assertThat(feed.receiptTimeWindow("source", "arrival-rollback")).isEmpty();
+    assertThat(feed.firstReceived("source", "arrival-rollback", at.plusSeconds(10), later))
+        .isEqualTo(at.plusSeconds(10));
+    assertThat(feed.firstReceived("source", "arrival-rollback", at.plusSeconds(20), first))
+        .isEqualTo(at.plusSeconds(10));
+    assertThat(feed.receiptTimeWindow("source", "arrival-rollback")).contains(later);
+  }
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})

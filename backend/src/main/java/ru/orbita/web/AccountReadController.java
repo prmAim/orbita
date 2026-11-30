@@ -2,50 +2,57 @@ package ru.orbita.web;
 
 import java.util.Map;
 import org.springframework.web.bind.annotation.*;
-import ru.orbita.account.AccountQuery;
 import ru.orbita.account.AccountReadService;
+import ru.orbita.account.api.AccountResponseMapper;
+import ru.orbita.account.api.dto.*;
 
 @RestController
 @RequestMapping("/api/account")
 final class AccountReadController {
   private final AccountReadService reads;
+  private final AccountResponseMapper responses;
 
-  AccountReadController(AccountReadService reads) {
+  AccountReadController(AccountReadService reads, AccountResponseMapper responses) {
     this.reads = reads;
+    this.responses = responses;
   }
 
   @GetMapping("/assets")
-  AccountReadService.Page assets(@RequestParam Map<String, String> query) {
-    return reads.page("assets", AccountQuery.parse(query));
+  AccountPageResponse<AssetResponse> assets(@RequestParam Map<String, String> query) {
+    return responses.page(
+        reads.page("assets", AccountPageRequest.parse(query).toQuery()), AssetResponse.class);
   }
 
   @GetMapping("/orders")
-  AccountReadService.Page orders(@RequestParam Map<String, String> query) {
-    return reads.page("orders", AccountQuery.parse(query));
+  AccountPageResponse<OrderResponse> orders(@RequestParam Map<String, String> query) {
+    return responses.page(
+        reads.page("orders", AccountPageRequest.parse(query).toQuery()), OrderResponse.class);
   }
 
   @GetMapping("/operations")
-  AccountReadService.Page operations(@RequestParam Map<String, String> query) {
-    return reads.page("operations", AccountQuery.parse(query));
+  AccountPageResponse<OperationResponse> operations(@RequestParam Map<String, String> query) {
+    return responses.page(
+        reads.page("operations", AccountPageRequest.parse(query).toQuery()),
+        OperationResponse.class);
   }
 
   @GetMapping("/order")
-  Map<String, Object> order(@RequestParam String id) {
-    return reads.exact("ORDER", id);
+  OrderResponse order(@RequestParam String id) {
+    return responses.response(reads.exact("ORDER", id), OrderResponse.class);
   }
 
   @GetMapping("/operation")
-  Map<String, Object> operation(@RequestParam String id) {
-    return reads.exact("OPERATION", id);
+  OperationResponse operation(@RequestParam String id) {
+    return responses.response(reads.exact("OPERATION", id), OperationResponse.class);
   }
 
   @GetMapping("/fill")
-  Map<String, Object> fill(@RequestParam String id) {
-    return reads.exact("FILL", id);
+  FillResponse fill(@RequestParam String id) {
+    return responses.response(reads.exact("FILL", id), FillResponse.class);
   }
 
   @GetMapping("/journal")
-  Map<String, Object> journal(@RequestParam long id) {
-    return reads.journal(id);
+  ExactJournalResponse journal(@RequestParam long id) {
+    return responses.response(reads.journal(id), ExactJournalResponse.class);
   }
 }

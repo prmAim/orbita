@@ -309,8 +309,10 @@ class InterfaceDemoIT {
                       == 0);
         }
         var encoder = new BCryptPasswordEncoder(12);
-        var actualOwner = new OwnerCredentials(db, encoder).loadUserByUsername("owner");
-        if (!encoder.matches(ownerPassword, actualOwner.getPassword()))
+        String configuredHash =
+            db.queryForObject(
+                "select password_hash from owner_credential where singleton", String.class);
+        if (!encoder.matches(ownerPassword, configuredHash))
           throw new IllegalStateException(
               "Preview owner authentication failed before scenario startup");
         String credentialBefore = digest(db, "owner_credential"),

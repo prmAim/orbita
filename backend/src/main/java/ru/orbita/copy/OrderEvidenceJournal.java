@@ -1,6 +1,5 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.EntityManager;
 import java.time.Clock;
 import java.util.*;
 import org.springframework.stereotype.Component;
@@ -15,15 +14,15 @@ import tools.jackson.databind.json.JsonMapper;
 /** Append-only inbox in the existing trading journal. Receipt commits before any decision. */
 @Component
 public class OrderEvidenceJournal {
-  private final EntityManager em;
+  private final OrderEvidenceRepository repository;
   private final TransactionTemplate tx;
   private final TransactionTemplate receiptTx;
   private final JsonMapper json;
   private final Clock clock;
 
   public OrderEvidenceJournal(
-      EntityManager em, TransactionTemplate tx, JsonMapper json, Clock clock) {
-    this.em = em;
+      OrderEvidenceRepository repository, TransactionTemplate tx, JsonMapper json, Clock clock) {
+    this.repository = repository;
     this.tx = tx;
     this.json = json;
     this.clock = clock;
@@ -53,67 +52,23 @@ public class OrderEvidenceJournal {
           var row =
               new JournalEntry(
                   clock.instant(), "ORDER_EVIDENCE_RECEIVED", evidence.instrumentId(), payload);
-          em.persist(row);
-          em.flush();
+          repository.appendAndFlush(row);
           return row.id();
         });
   }
 
   long highWater() {
-    return tx.execute(
-        _ ->
-            em.createQuery(
-                    "select coalesce(max(e.id),0) from JournalEntry e where e.category='ORDER_EVIDENCE_RECEIVED'",
-                    Long.class)
-                .getSingleResult());
+    return tx.execute(_ -> repository.highWater());
   }
 
   List<Pending> pending(long after, long through) {
-    return tx.execute(
-        _ ->
-            em
-                .createQuery(
-                    "from JournalEntry e where e.id>:after and e.id<=:through and e.category='ORDER_EVIDENCE_RECEIVED' and not exists (select a.id from JournalEntry a where a.category='ORDER_EVIDENCE_APPLIED' and a.detail=str(e.id)) order by e.id",
-                    JournalEntry.class)
-                .setParameter("after", after)
-                .setParameter("through", through)
-                .setMaxResults(200)
-                .getResultList()
-                .stream()
-                .map(this::decode)
-                .toList());
+    return tx.execute(_ -> repository.pending(after, through).stream().map(this::decode).toList());
   }
 
   /** Complete attempt history, including unapplied receipts and trades linked by the stream IDs. */
   List<Pending> history(OrderRequest attempt) {
-    var rows =
-        em.createNativeQuery(
-                """
-        with receipts as materialized (
-          select * from journal_entry where category='ORDER_EVIDENCE_RECEIVED'
-        ), own as materialized (
-          select * from receipts where detail::jsonb #>> '{evidence,accountId}'=:account
-        ), direct as materialized (
-          select * from own where detail::jsonb #>> '{evidence,requestId}'=:request
-            or detail::jsonb #>> '{evidence,sdkEvidence,responseRequestId}'=:request
-        )
-        select * from own where id in (select id from direct)
-          or (detail::jsonb #>> '{evidence,sdkEvidence,source}'='ORDER_STATE_STREAM'
-            and exists (select 1 from direct d
-              where d.detail::jsonb #>> '{evidence,sdkEvidence,source}'='ORDER_STATE_STREAM'
-                and d.detail::jsonb #>> '{evidence,sdkEvidence,responseOrderId}'=own.detail::jsonb #>> '{evidence,sdkEvidence,responseOrderId}'
-                and d.detail::jsonb #>> '{evidence,sdkEvidence,tradeOrderId}'=own.detail::jsonb #>> '{evidence,sdkEvidence,tradeOrderId}'))
-          or (detail::jsonb #>> '{evidence,sdkEvidence,source}'='TRADES_STREAM'
-            and detail::jsonb #>> '{evidence,sdkEvidence,responseOrderId}' in (
-              select detail::jsonb #>> '{evidence,sdkEvidence,tradeOrderId}' from direct
-              where detail::jsonb #>> '{evidence,sdkEvidence,source}'='ORDER_STATE_STREAM'))
-        order by id
-        """,
-                JournalEntry.class)
-            .setParameter("account", attempt.accountId())
-            .setParameter("request", attempt.requestId().toString())
-            .getResultList();
-    return rows.stream().map(row -> decode((JournalEntry) row)).toList();
+    var rows = repository.history(attempt.accountId(), attempt.requestId());
+    return rows.stream().map(row -> decode(row)).toList();
   }
 
   record ReasonEvidence(
@@ -128,37 +83,14 @@ public class OrderEvidenceJournal {
    * Successful cancel returns GET_ORDER_STATE facts, so its mutation barrier must be checked too.
    */
   boolean onlyOriginalMutation(UUID requestId) {
-    return em.createQuery(
-                """
-        select count(c) from JournalEntry c where c.category='CANCEL_STARTED' and c.detail=:request
-          and not exists (select n.id from JournalEntry n where n.category='CANCEL_KNOWN_NOT_SENT'
-            and n.id>c.id and n.detail like :notSent
-            and not exists (select later.id from JournalEntry later where later.category='CANCEL_STARTED'
-              and later.detail=:request and later.id>c.id and later.id<n.id))
-        """,
-                Long.class)
-            .setParameter("request", requestId.toString())
-            .setParameter("notSent", requestId + ":%")
-            .getSingleResult()
-        == 0;
+    return repository.onlyOriginalMutation(requestId);
   }
 
   Optional<ReasonEvidence> latestReason(UUID requestId) {
-    var rows =
-        em.createNativeQuery(
-                """
-        with reasons as materialized (
-          select * from journal_entry where category in ('ORDER_REASON_QUALIFIED','ORDER_REASON_INVALIDATED')
-        )
-        select * from reasons where detail::jsonb ->> 'requestId'=:request order by id desc limit 1
-        """,
-                JournalEntry.class)
-            .setParameter("request", requestId.toString())
-            .getResultList();
+    var rows = repository.latestReason(requestId);
     return rows.isEmpty()
         ? Optional.empty()
-        : Optional.of(
-            json.readValue(((JournalEntry) rows.getFirst()).view().detail(), ReasonEvidence.class));
+        : Optional.of(json.readValue(rows.getFirst().view().detail(), ReasonEvidence.class));
   }
 
   void qualifyReason(
@@ -195,7 +127,7 @@ public class OrderEvidenceJournal {
       ru.orbita.broker.BrokerGateway.RejectionReason reason,
       String detail,
       List<Pending> history) {
-    em.persist(
+    repository.append(
         new JournalEntry(
             clock.instant(),
             category,
@@ -237,7 +169,7 @@ public class OrderEvidenceJournal {
             raw.directionValue(),
             raw.responseOrderId(),
             raw.tradeOrderId());
-    em.persist(
+    repository.append(
         new JournalEntry(
             clock.instant(),
             "ORDER_TRADE_LINK",
@@ -253,29 +185,19 @@ public class OrderEvidenceJournal {
         || state
             && (observation.responseOrderId() == null || observation.responseOrderId().isBlank()))
       return Optional.empty();
-    var query =
-        em.createNativeQuery(
-                """
-            with links as materialized (select * from journal_entry where category='ORDER_TRADE_LINK')
-            select distinct on (detail::jsonb ->> 'requestId') * from links
-            where detail::jsonb ->> 'account'=:account
-            and detail::jsonb ->> 'exchangeOrderId'=:orderId
-            """
-                    + (state ? " and detail::jsonb ->> 'internalOrderId'=:internalId" : "")
-                    + " order by detail::jsonb ->> 'requestId',id desc limit 201",
-                JournalEntry.class)
-            .setParameter("account", observation.responseAccountId())
-            .setParameter("orderId", exchangeId);
-    if (state) query.setParameter("internalId", observation.responseOrderId());
-    var candidates = query.getResultList();
+    var candidates =
+        repository.links(
+            observation.responseAccountId(),
+            exchangeId,
+            state ? observation.responseOrderId() : null);
     if (candidates.size() > 200)
       return Optional.empty(); // Ambiguous excessive history needs unary reconciliation.
     Set<UUID> ids = new HashSet<>();
     for (var candidate : candidates) {
-      var row = (JournalEntry) candidate;
+      var row = candidate;
       var link = json.readValue(row.view().detail(), TradeLink.class);
       {
-        var intent = em.find(CopyIntent.class, link.requestId());
+        var intent = repository.intent(link.requestId());
         if (intent != null
             && intent.instrumentId.equals(link.instrument())
             && intent.side.equals(link.direction() == 1 ? "BUY" : "SELL")
@@ -286,16 +208,11 @@ public class OrderEvidenceJournal {
   }
 
   boolean applied(long sequence) {
-    return em.createQuery(
-                "select count(e) from JournalEntry e where e.category='ORDER_EVIDENCE_APPLIED' and e.detail=:sequence",
-                Long.class)
-            .setParameter("sequence", Long.toString(sequence))
-            .getSingleResult()
-        > 0;
+    return repository.applied(sequence);
   }
 
   void markApplied(long sequence, String instrument) {
-    em.persist(
+    repository.append(
         new JournalEntry(
             clock.instant(), "ORDER_EVIDENCE_APPLIED", instrument, Long.toString(sequence)));
   }

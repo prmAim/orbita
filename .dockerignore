@@ -2,12 +2,14 @@
 .agents
 .codex
 .scratch
+**/.scratch
 .venv
 **/node_modules
 **/target
 **/.env
 **/.env.*
 **/dist
+backend/src/main/resources/static
 .offline
 dist
 build

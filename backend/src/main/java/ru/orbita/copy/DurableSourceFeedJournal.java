@@ -1,6 +1,5 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.EntityManager;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -15,7 +14,7 @@ import ru.orbita.runtime.ApplicationReadiness;
 public class DurableSourceFeedJournal implements SourceFeedJournal {
   private final CopyService copies;
   private final ControlService control;
-  private final EntityManager em;
+  private final SourceFeedRepository repository;
   private final TransactionTemplate tx;
   private final TimeAuthority time;
   private final BrokerConnectivityEvents connectivity;
@@ -25,7 +24,7 @@ public class DurableSourceFeedJournal implements SourceFeedJournal {
   public DurableSourceFeedJournal(
       CopyService copies,
       ControlService control,
-      EntityManager em,
+      SourceFeedRepository repository,
       TransactionTemplate tx,
       TimeAuthority time,
       BrokerConnectivityEvents connectivity,
@@ -33,7 +32,7 @@ public class DurableSourceFeedJournal implements SourceFeedJournal {
       TradingService trading) {
     this.copies = copies;
     this.control = control;
-    this.em = em;
+    this.repository = repository;
     this.tx = tx;
     this.time = time;
     this.connectivity = connectivity;
@@ -70,12 +69,7 @@ public class DurableSourceFeedJournal implements SourceFeedJournal {
   public List<BrokerGateway.SourceExecution> pendingTimestampRecovery() {
     return tx.execute(
         _ ->
-            em
-                .createQuery(
-                    "from SourceExecutionEntity where executedAt is null and disposition='RECEIVED' order by receivedAt,id",
-                    SourceExecutionEntity.class)
-                .getResultList()
-                .stream()
+            repository.pendingTimestampRecovery().stream()
                 .map(
                     e ->
                         new BrokerGateway.SourceExecution(
@@ -102,14 +96,14 @@ public class DurableSourceFeedJournal implements SourceFeedJournal {
         _ -> {
           control.gate();
           String key = CopyService.key(account, trade);
-          var receipt = em.find(IncomingReceipt.class, key);
+          var receipt = repository.receipt(key);
           if (receipt == null) {
             receipt = new IncomingReceipt(key, at);
             if (captured != null) {
               receipt.firstEarliest = captured.earliest();
               receipt.firstLatest = captured.latest();
             }
-            em.persist(receipt);
+            repository.addReceipt(receipt);
           }
           return receipt.firstReceived;
         });
@@ -118,7 +112,7 @@ public class DurableSourceFeedJournal implements SourceFeedJournal {
   public Optional<TimeWindow> receiptTimeWindow(String account, String trade) {
     return tx.execute(
         _ ->
-            Optional.ofNullable(em.find(IncomingReceipt.class, CopyService.key(account, trade)))
+            Optional.ofNullable(repository.receipt(CopyService.key(account, trade)))
                 .filter(r -> r.firstEarliest != null && r.firstLatest != null)
                 .map(r -> new TimeWindow(r.firstEarliest, r.firstLatest)));
   }

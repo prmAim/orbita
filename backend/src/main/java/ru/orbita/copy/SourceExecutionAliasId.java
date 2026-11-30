@@ -1,21 +1,16 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.Column;
-import jakarta.persistence.Embeddable;
 import java.io.Serializable;
 import java.util.Objects;
 
-@Embeddable
 public class SourceExecutionAliasId implements Serializable {
-  @Column(name = "account_id", nullable = false)
   String accountId;
 
-  @Column(name = "alias_trade_id", nullable = false)
   String aliasTradeId;
 
   protected SourceExecutionAliasId() {}
 
-  SourceExecutionAliasId(String accountId, String aliasTradeId) {
+  public SourceExecutionAliasId(String accountId, String aliasTradeId) {
     this.accountId = accountId;
     this.aliasTradeId = aliasTradeId;
   }
@@ -31,5 +26,13 @@ public class SourceExecutionAliasId implements Serializable {
   @Override
   public int hashCode() {
     return Objects.hash(accountId, aliasTradeId);
+  }
+
+  public String getAccountId() {
+    return accountId;
+  }
+
+  public String getAliasTradeId() {
+    return aliasTradeId;
   }
 }

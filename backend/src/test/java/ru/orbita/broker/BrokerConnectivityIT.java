@@ -40,6 +40,7 @@ class BrokerConnectivityIT {
   }
 
   @Autowired BrokerConnectivityService connectivity;
+  @Autowired BrokerConnectivityRepository connectivityRepository;
   @Autowired NotificationService notifications;
   @Autowired NotificationPublisher publisher;
   @Autowired TransactionTemplate transactions;
@@ -51,6 +52,156 @@ class BrokerConnectivityIT {
   @Autowired DurableSourceFeedJournal feedJournal;
   @Autowired ApplicationReadiness readiness;
   @TempDir java.nio.file.Path directory;
+
+  @Autowired jakarta.persistence.EntityManager em;
+
+  @Test
+  void lockingReadsStayFreshAfterBulkWritesWithoutFlushingControlState() {
+    transactions.executeWithoutResult(
+        tx -> {
+          var state = em.find(ru.orbita.control.persistence.ControlStateEntity.class, 1);
+          state.setMode("RESTORED");
+          assertThat(connectivityRepository.controlMode()).isEqualTo("STOPPED");
+          assertThat(connectivityRepository.lock().restoreSession()).isNull();
+          var session = UUID.randomUUID();
+          connectivityRepository.resetRestored(session);
+          assertThat(connectivityRepository.lock().restoreSession()).isEqualTo(session);
+          assertThat(connectivityRepository.controlMode()).isEqualTo("STOPPED");
+          em.flush();
+          assertThat(connectivityRepository.controlMode()).isEqualTo("RESTORED");
+          tx.setRollbackOnly();
+        });
+    assertThat(control.status().mode()).isEqualTo("STOPPED");
+  }
+
+  @Test
+  void singletonRowLockIsHeldUntilOuterCommitAndNextReaderSeesCommittedState() throws Exception {
+    var pid = new java.util.concurrent.LinkedBlockingQueue<Integer>();
+    var session = UUID.randomUUID();
+    try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var second =
+          new java.util.concurrent.atomic.AtomicReference<
+              java.util.concurrent.Future<BrokerConnectivityRepository.State>>();
+      transactions.executeWithoutResult(
+          tx -> {
+            connectivityRepository.lock();
+            connectivityRepository.resetRestored(session);
+            second.set(
+                executor.submit(
+                    () ->
+                        transactions.execute(
+                            other -> {
+                              pid.add(db.queryForObject("select pg_backend_pid()", Integer.class));
+                              return connectivityRepository.lock();
+                            })));
+            try {
+              Integer waiting = pid.poll(5, java.util.concurrent.TimeUnit.SECONDS);
+              assertThat(waiting).isNotNull();
+              org.awaitility.Awaitility.await()
+                  .atMost(java.time.Duration.ofSeconds(5))
+                  .untilAsserted(
+                      () ->
+                          assertThat(
+                                  db.queryForObject(
+                                      "select cardinality(pg_blocking_pids(?))",
+                                      Integer.class,
+                                      waiting))
+                              .isPositive());
+              assertThat(second.get().isDone()).isFalse();
+            } catch (InterruptedException failure) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(failure);
+            }
+          });
+      assertThat(second.get().get(5, java.util.concurrent.TimeUnit.SECONDS).restoreSession())
+          .isEqualTo(session);
+    }
+  }
+
+  @Test
+  void concurrentLossesCreateOneNotification() throws Exception {
+    var ready = new java.util.concurrent.CountDownLatch(2);
+    var start = new java.util.concurrent.CountDownLatch(1);
+    try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var futures = new ArrayList<java.util.concurrent.Future<?>>();
+      for (int i = 0; i < 2; i++)
+        futures.add(
+            executor.submit(
+                () -> {
+                  ready.countDown();
+                  if (!start.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    throw new AssertionError("Start timeout");
+                  connectivity.connectionLost(BrokerConnectivityEvents.Cause.TRANSPORT_UNAVAILABLE);
+                  return null;
+                }));
+      try {
+        assertThat(ready.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      } finally {
+        start.countDown();
+      }
+      for (var future : futures) future.get(10, java.util.concurrent.TimeUnit.SECONDS);
+    }
+    assertThat(notifications.list(200)).hasSize(1);
+    assertThat(connectivity.status().lossNotificationId())
+        .isEqualTo(notifications.list(200).getFirst().id());
+  }
+
+  @Test
+  void singletonInitializationIsIdempotentAndParticipatesInRollback() throws Exception {
+    db.update("delete from broker_connectivity");
+    transactions.executeWithoutResult(
+        tx -> {
+          connectivityRepository.ensureState();
+          assertThat(connectivityRepository.lock().notice()).isNull();
+          tx.setRollbackOnly();
+        });
+    assertThat(db.queryForObject("select count(*) from broker_connectivity", Integer.class))
+        .isZero();
+    var start = new java.util.concurrent.CyclicBarrier(2);
+    try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var futures = new ArrayList<java.util.concurrent.Future<?>>();
+      for (int i = 0; i < 2; i++)
+        futures.add(
+            executor.submit(
+                () -> {
+                  start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                  transactions.executeWithoutResult(
+                      tx -> {
+                        connectivityRepository.ensureState();
+                        assertThat(connectivityRepository.lock().notice()).isNull();
+                      });
+                  return null;
+                }));
+      for (var future : futures) future.get(10, java.util.concurrent.TimeUnit.SECONDS);
+    }
+    assertThat(db.queryForObject("select count(*) from broker_connectivity", Integer.class))
+        .isEqualTo(1);
+  }
+
+  @Test
+  void restoreJournalAndStateRollbackWithTheOutbox() {
+    connectivity.connectionLost(BrokerConnectivityEvents.Cause.TRANSPORT_UNAVAILABLE);
+    var before = connectivity.status();
+    var notice = notifications.get(before.lossNotificationId());
+    transactions.executeWithoutResult(
+        tx -> {
+          connectivity.restoredCopyOpened();
+          assertThat(connectivity.status().disconnected()).isFalse();
+          assertThat(
+                  db.queryForObject(
+                      "select count(*) from journal_entry where category='BROKER_CONNECTIVITY_RESTORE_RESET'",
+                      Integer.class))
+              .isEqualTo(1);
+          tx.setRollbackOnly();
+        });
+    assertThat(connectivity.status()).isEqualTo(before);
+    assertThat(notifications.get(before.lossNotificationId())).isEqualTo(notice);
+    assertThat(
+            db.queryForObject(
+                "select count(*) from journal_entry where category='BROKER_CONNECTIVITY_RESTORE_RESET'",
+                Integer.class))
+        .isZero();
+  }
 
   @BeforeEach
   void reset() {
@@ -202,7 +353,7 @@ class BrokerConnectivityIT {
 
   private BrokerConnectivityService restarted(OrbitaProperties settings) {
     return new BrokerConnectivityService(
-        db, transactions, publisher, notifications, clock, settings);
+        connectivityRepository, transactions, publisher, notifications, clock, settings);
   }
 
   @Test

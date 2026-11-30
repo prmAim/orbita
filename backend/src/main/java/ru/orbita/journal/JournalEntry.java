@@ -1,28 +1,20 @@
 package ru.orbita.journal;
 
-import jakarta.persistence.*;
 import java.time.Instant;
 
-@Entity
-@Table(name = "journal_entry")
 public class JournalEntry {
-  @Id
-  @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "journal_seq")
-  @SequenceGenerator(name = "journal_seq", sequenceName = "journal_seq", allocationSize = 1)
+
   long id;
 
-  @Column(nullable = false)
   Instant occurredAt;
 
-  @Column(nullable = false)
   String category;
 
   String instrument;
 
-  @Column(nullable = false, columnDefinition = "text")
   String detail;
 
-  protected JournalEntry() {}
+  public JournalEntry() {}
 
   public JournalEntry(Instant time, String category, String instrument, String detail) {
     this.occurredAt = time;
@@ -40,5 +32,45 @@ public class JournalEntry {
 
   public long id() {
     return id;
+  }
+
+  public long getId() {
+    return id;
+  }
+
+  public void setId(long value) {
+    id = value;
+  }
+
+  public Instant getOccurredAt() {
+    return occurredAt;
+  }
+
+  public void setOccurredAt(Instant value) {
+    occurredAt = value;
+  }
+
+  public String getCategory() {
+    return category;
+  }
+
+  public void setCategory(String value) {
+    category = value;
+  }
+
+  public String getInstrument() {
+    return instrument;
+  }
+
+  public void setInstrument(String value) {
+    instrument = value;
+  }
+
+  public String getDetail() {
+    return detail;
+  }
+
+  public void setDetail(String value) {
+    detail = value;
   }
 }

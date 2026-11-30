@@ -59,6 +59,136 @@ class NotificationDeliveryIT {
   @Autowired MutableClock clock;
   @Autowired JdbcTemplate db;
 
+  @Autowired ru.orbita.notifications.NotificationRepository repository;
+  @Autowired jakarta.persistence.EntityManager em;
+
+  @Test
+  void mixedOutboxWritesAreVisibleToJdbcAndRollbackWithBusinessState() {
+    var id = UUID.randomUUID();
+    var attempt = UUID.randomUUID();
+    String originalMode =
+        db.queryForObject("select mode from control_state where id=1", String.class);
+    transactions.executeWithoutResult(
+        tx -> {
+          em.find(ru.orbita.control.persistence.ControlStateEntity.class, 1).setMode("STOPPED");
+          long journal = repository.appendJournal(clock.instant(), "TEST", "", "original");
+          repository.insert(id, "TEST", "", clock.instant(), journal, clock.instant());
+          assertThat(repository.lockCandidate(id, true, clock.instant())).hasSize(1);
+          repository.markSending(id, attempt, clock.instant(), "MANUAL");
+          repository.insertAttempt(attempt, id, "MANUAL", clock.instant(), "original");
+          assertThat(
+                  db.queryForObject(
+                      "select count(*) from notification_attempt where id=?",
+                      Integer.class,
+                      attempt))
+              .isEqualTo(1);
+          tx.setRollbackOnly();
+        });
+    assertThat(repository.find(id)).isEmpty();
+    assertThat(repository.attempts(id)).isEmpty();
+    assertThat(db.queryForObject("select mode from control_state where id=1", String.class))
+        .isEqualTo(originalMode);
+  }
+
+  @Test
+  void currentProjectionSeesJournalUpdateAndLaterDirtyCheckingDoesNotOverwriteIt() {
+    UUID id =
+        transactions.execute(tx -> publisher.publish("TEST", "", clock.instant(), "original"));
+    transactions.executeWithoutResult(
+        tx -> {
+          long journalId =
+              db.queryForObject("select journal_id from notification where id=?", Long.class, id);
+          var managed = em.find(ru.orbita.journal.persistence.JournalEntryEntity.class, journalId);
+          assertThat(repository.updateText(id, "revised")).isEqualTo(1);
+          assertThat(repository.currentText(id)).isEqualTo("revised");
+          managed.setInstrument("changed-in-same-transaction");
+          em.flush();
+          assertThat(repository.find(id).getFirst().text()).isEqualTo("revised");
+        });
+    assertThat(repository.currentText(id)).isEqualTo("revised");
+  }
+
+  @Test
+  void stateTransitionsKeepVersionAndRejectLateClaimWithoutChangingAttemptPayload() {
+    UUID id =
+        transactions.execute(tx -> publisher.publish("TEST", "", clock.instant(), "original"));
+    UUID old = UUID.randomUUID(), current = UUID.randomUUID();
+    transactions.executeWithoutResult(
+        tx -> {
+          repository.lock(id);
+          repository.markSending(id, old, clock.instant(), "MANUAL");
+          repository.insertAttempt(old, id, "MANUAL", clock.instant(), "immutable");
+          assertThat(repository.lockSending(id, old)).hasSize(1);
+          repository.reschedule(id, clock.instant());
+          repository.markSending(id, current, clock.instant(), "AUTOMATIC");
+          assertThat(repository.lockSending(id, old)).isEmpty();
+          assertThat(repository.lockSending(id, current)).hasSize(1);
+          repository.completeAttempt(old, clock.instant(), "SUCCESS", "done");
+          repository.interruptAttempt(old, clock.instant().plusSeconds(1));
+          assertThat(repository.attempts(id).getFirst().result()).isEqualTo("SUCCESS");
+          assertThat(repository.attempts(id).getFirst().payload()).isEqualTo("immutable");
+          repository.complete(id, "DELIVERED", 2, null, null, "done");
+          assertThat(repository.find(id).getFirst().nextAttemptAt()).isNull();
+          assertThat(
+                  db.queryForObject("select version from notification where id=?", Long.class, id))
+              .isEqualTo(4);
+        });
+  }
+
+  @Test
+  void competingClaimsCreateExactlyOneAttempt() throws Exception {
+    UUID id =
+        transactions.execute(tx -> publisher.publish("TEST", "", clock.instant(), "original"));
+    var start = new java.util.concurrent.CyclicBarrier(2);
+    try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var futures = new ArrayList<java.util.concurrent.Future<Boolean>>();
+      for (int i = 0; i < 2; i++)
+        futures.add(
+            executor.submit(
+                () -> {
+                  start.await(5, TimeUnit.SECONDS);
+                  return transactions.execute(
+                      tx -> {
+                        if (repository.lockCandidate(id, true, clock.instant()).isEmpty())
+                          return false;
+                        var attempt = UUID.randomUUID();
+                        repository.markSending(id, attempt, clock.instant(), "AUTOMATIC");
+                        repository.insertAttempt(
+                            attempt, id, "AUTOMATIC", clock.instant(), "original");
+                        return true;
+                      });
+                }));
+      int claimed = 0;
+      for (var future : futures) if (future.get(5, TimeUnit.SECONDS)) claimed++;
+      assertThat(claimed).isEqualTo(1);
+    }
+    assertThat(repository.attempts(id)).hasSize(1);
+  }
+
+  @Test
+  void projectionsPreserveOrderingLimitsAndMissingResults() {
+    UUID lower = UUID.fromString("00000000-0000-0000-0000-000000000001");
+    UUID higher = UUID.fromString("00000000-0000-0000-0000-000000000002");
+    Instant at = clock.instant().plus(Duration.ofDays(365));
+    transactions.executeWithoutResult(
+        tx -> {
+          for (UUID id : List.of(lower, higher)) {
+            long journal = repository.appendJournal(at, "TEST", "", "ordered");
+            repository.insert(id, "TEST", "", at, journal, at);
+          }
+          assertThat(repository.list(2))
+              .extracting(ru.orbita.notifications.NotificationRepository.Event::id)
+              .containsExactly(higher, lower);
+          assertThat(repository.list(1)).hasSize(1);
+          assertThat(repository.list(0)).isEmpty();
+          assertThat(repository.find(UUID.randomUUID())).isEmpty();
+          assertThat(repository.lock(UUID.randomUUID())).isEmpty();
+          assertThat(repository.lockSending(lower, null)).isEmpty();
+          assertThat(repository.updateText(UUID.randomUUID(), "missing")).isZero();
+          tx.setRollbackOnly();
+        });
+  }
+
   @BeforeEach
   void resetFixture() {
     clock.now = Instant.parse("2026-11-13T09:00:00Z");
@@ -68,6 +198,47 @@ class NotificationDeliveryIT {
     telegram.lastText = null;
     telegram.beforeSend = null;
     transactions.clearObserver();
+  }
+
+  @Test
+  void automaticWorkerSkipsLockedEventAndSendsOnlyAfterClaimCommit() throws Exception {
+    UUID first =
+        transactions.execute(tx -> publisher.publish("SKIP", "FIRST", clock.instant(), "First"));
+    UUID second =
+        transactions.execute(
+            tx -> publisher.publish("SKIP", "SECOND", clock.instant().plusSeconds(1), "Second"));
+    telegram.beforeSend =
+        () -> {
+          assertThat(
+                  org.springframework.transaction.support.TransactionSynchronizationManager
+                      .isActualTransactionActive())
+              .isFalse();
+          assertThat(notifications.get(second).status()).isEqualTo("SENDING");
+          assertThat(notifications.attempts(second)).hasSize(1);
+        };
+    try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
+        var connection = db.getDataSource().getConnection()) {
+      connection.setAutoCommit(false);
+      try {
+        try (var lock =
+            connection.prepareStatement("select id from notification where id=? for update")) {
+          lock.setObject(1, first);
+          try (var rows = lock.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+          }
+        }
+        executor.submit(notifications::deliverDue).get(5, TimeUnit.SECONDS);
+        assertThat(notifications.get(first).status()).isEqualTo("PENDING");
+        assertThat(notifications.attempts(first)).isEmpty();
+        assertThat(notifications.get(second).status()).isEqualTo("DELIVERED");
+        assertThat(telegram.messages).containsExactly(notifications.get(second).text());
+      } finally {
+        connection.rollback();
+      }
+    }
+    notifications.deliverDue();
+    assertThat(notifications.get(first).status()).isEqualTo("DELIVERED");
+    assertThat(notifications.attempts(first)).hasSize(1);
   }
 
   @Test
@@ -149,35 +320,9 @@ class NotificationDeliveryIT {
       db.execute("analyze notification");
 
       String manualDuePlan =
-          String.join(
-              "\n",
-              db.queryForList(
-                  """
-                  explain (format text)
-                  select id,claim_id,claim_kind,automatic_failures,next_attempt_at
-                    from notification
-                   where status='SENDING' and claim_kind='MANUAL'
-                     and next_attempt_at<=timestamptz '2026-11-20 23:00:00+00'
-                     and claim_started_at<=timestamptz '2026-11-20 22:59:50+00'
-                   order by occurred_at,id limit 1 for update
-                  """,
-                  String.class));
+          explainCaptured(() -> repository.lockOverdueManual(null, now, now.minusSeconds(10)));
       String otherStalePlan =
-          String.join(
-              "\n",
-              db.queryForList(
-                  """
-                  explain (format text)
-                  select id,claim_id,claim_kind,automatic_failures,next_attempt_at
-                    from notification
-                   where status='SENDING'
-                     and claim_started_at<=timestamptz '2026-11-20 22:59:50+00'
-                     and (claim_kind is distinct from 'MANUAL'
-                          or next_attempt_at is null
-                          or next_attempt_at>timestamptz '2026-11-20 23:00:00+00')
-                   order by occurred_at,id for update skip locked
-                  """,
-                  String.class));
+          explainCaptured(() -> repository.lockInterrupted(null, now, now.minusSeconds(10)));
 
       assertThat(manualDuePlan).contains("notification_sending_recovery_idx");
       assertThat(otherStalePlan).contains("notification_sending_recovery_idx");
@@ -746,8 +891,119 @@ class NotificationDeliveryIT {
     }
   }
 
+  private String explainCaptured(Runnable selection) {
+    SqlCapture.captured.set(new ArrayList<>());
+    List<SqlCapture.Statement> statements;
+    try {
+      transactions.executeWithoutResult(
+          tx -> {
+            selection.run();
+            tx.setRollbackOnly();
+          });
+      statements = List.copyOf(SqlCapture.captured.get());
+    } finally {
+      SqlCapture.captured.remove();
+    }
+    var statement =
+        statements.stream()
+            .filter(
+                row ->
+                    row.sql().contains("notification")
+                        && row.sql().toLowerCase(java.util.Locale.ROOT).contains("update"))
+            .findFirst()
+            .orElseThrow();
+    return db.execute(
+        (org.springframework.jdbc.core.ConnectionCallback<String>)
+            connection -> {
+              try (var explain =
+                  connection.prepareStatement("explain (format text) " + statement.sql())) {
+                for (var binding : statement.bindings()) {
+                  try {
+                    binding.method().invoke(explain, binding.arguments());
+                  } catch (ReflectiveOperationException failure) {
+                    throw new IllegalStateException(failure);
+                  }
+                }
+                try (var rows = explain.executeQuery()) {
+                  var plan = new StringBuilder();
+                  while (rows.next()) plan.append(rows.getString(1)).append('\n');
+                  return plan.toString();
+                }
+              }
+            });
+  }
+
+  static class SqlCapture extends org.springframework.jdbc.datasource.DelegatingDataSource {
+    static final ThreadLocal<List<Statement>> captured = new ThreadLocal<>();
+
+    record Binding(java.lang.reflect.Method method, Object[] arguments) {}
+
+    record Statement(String sql, List<Binding> bindings) {}
+
+    SqlCapture(javax.sql.DataSource target) {
+      super(target);
+    }
+
+    @Override
+    public java.sql.Connection getConnection() throws java.sql.SQLException {
+      return wrap(super.getConnection());
+    }
+
+    @Override
+    public java.sql.Connection getConnection(String user, String password)
+        throws java.sql.SQLException {
+      return wrap(super.getConnection(user, password));
+    }
+
+    private java.sql.Connection wrap(java.sql.Connection target) {
+      return (java.sql.Connection)
+          java.lang.reflect.Proxy.newProxyInstance(
+              getClass().getClassLoader(),
+              new Class<?>[] {java.sql.Connection.class},
+              (proxy, method, args) -> {
+                Object result = invoke(method, target, args);
+                if (method.getName().equals("prepareStatement") && captured.get() != null) {
+                  var bindings = new ArrayList<Binding>();
+                  captured.get().add(new Statement((String) args[0], bindings));
+                  return java.lang.reflect.Proxy.newProxyInstance(
+                      getClass().getClassLoader(),
+                      new Class<?>[] {java.sql.PreparedStatement.class},
+                      (p, m, a) -> {
+                        if (m.getName().startsWith("set")
+                            && a != null
+                            && a.length >= 2
+                            && a[0] instanceof Integer) bindings.add(new Binding(m, a.clone()));
+                        return invoke(m, result, a);
+                      });
+                }
+                return result;
+              });
+    }
+
+    private static Object invoke(java.lang.reflect.Method method, Object target, Object[] args)
+        throws Throwable {
+      try {
+        return method.invoke(target, args);
+      } catch (java.lang.reflect.InvocationTargetException failure) {
+        throw failure.getCause();
+      }
+    }
+  }
+
   @TestConfiguration(proxyBeanMethods = false)
   static class TransactionConfiguration {
+    @Bean
+    static org.springframework.beans.factory.config.BeanPostProcessor captureSql() {
+      return new org.springframework.beans.factory.config.BeanPostProcessor() {
+        @Override
+        public Object postProcessAfterInitialization(Object bean, String name) {
+          return bean instanceof javax.sql.DataSource datasource
+              ? new SqlCapture(datasource)
+              : bean;
+        }
+      };
+    }
+
     @Bean
     @Primary
     CommitAwareTransactionTemplate commitAwareTransactionTemplate(

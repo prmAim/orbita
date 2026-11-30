@@ -1,7 +1,5 @@
 package ru.orbita.control;
 
-import jakarta.persistence.EntityManager;
-import jakarta.persistence.LockModeType;
 import java.math.BigDecimal;
 import java.time.*;
 import java.util.*;
@@ -13,7 +11,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 import ru.orbita.broker.BrokerGateway;
 import ru.orbita.broker.BrokerGateway.CapitalEvidence;
 import ru.orbita.copy.Rational;
-import ru.orbita.journal.JournalEntry;
 import ru.orbita.notifications.NotificationPublisher;
 import ru.orbita.notifications.NotificationService;
 
@@ -22,8 +19,7 @@ import ru.orbita.notifications.NotificationService;
  */
 @Service
 public class ControlService {
-  private static final ZoneId MOSCOW = ZoneId.of("Europe/Moscow");
-  private final EntityManager em;
+  private final ControlRepository repository;
   private final TransactionTemplate tx;
   private final Clock clock;
   private final OrbitaProperties properties;
@@ -41,7 +37,7 @@ public class ControlService {
   private record AbandonedCapital(Attempt attempt, String reason) {}
 
   public ControlService(
-      EntityManager em,
+      ControlRepository repository,
       TransactionTemplate tx,
       Clock clock,
       OrbitaProperties properties,
@@ -54,7 +50,7 @@ public class ControlService {
       ObjectProvider<UnsentIntentStop> unsentIntents,
       ru.orbita.broker.BrokerConnectivityEvents connectivity,
       ru.orbita.runtime.ApplicationReadiness readiness) {
-    this.em = em;
+    this.repository = repository;
     this.tx = tx;
     this.clock = clock;
     this.properties = properties;
@@ -122,11 +118,7 @@ public class ControlService {
       String instrumentId, boolean paused, boolean waiting, boolean reconciled, String reason) {}
 
   ControlState lock() {
-    return em.find(
-        ControlState.class,
-        1,
-        LockModeType.PESSIMISTIC_WRITE,
-        Map.of("jakarta.persistence.lock.timeout", 5000));
+    return repository.lock();
   }
 
   /** Serializes identity resolution with source admission in the caller's transaction. */
@@ -153,7 +145,7 @@ public class ControlService {
   }
 
   public Status status() {
-    return tx.execute(_ -> view(em.find(ControlState.class, 1)));
+    return tx.execute(_ -> view(repository.find()));
   }
 
   public Gate gate() {
@@ -221,10 +213,7 @@ public class ControlService {
   public List<InstrumentStatus> instruments() {
     return tx.execute(
         _ ->
-            em
-                .createQuery("from InstrumentState order by instrumentId", InstrumentState.class)
-                .getResultList()
-                .stream()
+            repository.instruments().stream()
                 .map(
                     s ->
                         new InstrumentStatus(
@@ -279,12 +268,8 @@ public class ControlService {
               state.attemptId = UUID.randomUUID();
               state.attemptKind = kind;
               if ("MANDATORY".equals(kind)) state.recalculationPaused = true;
-              em.persist(
-                  new JournalEntry(
-                      clock.instant(),
-                      "RECALCULATION_STARTED",
-                      null,
-                      kind + " " + state.attemptId));
+              repository.appendJournal(
+                  clock.instant(), "RECALCULATION_STARTED", null, kind + " " + state.attemptId);
               return new Attempt(state.attemptId, state.generation, kind, 0, 0, 0, null);
             });
     if (attempt == null) return status();
@@ -454,16 +439,15 @@ public class ControlService {
             state.automaticBoundary = null;
             if (!state.observationActivated) state.feedReady = false;
           }
-          em.persist(
-              new JournalEntry(
-                  now,
-                  "COEFFICIENT_SAVED",
-                  null,
-                  receipt.values().coefficient().toPlainString()
-                      + " due="
-                      + state.completedDue
-                      + " candidate="
-                      + receipt.id()));
+          repository.appendJournal(
+              now,
+              "COEFFICIENT_SAVED",
+              null,
+              receipt.values().coefficient().toPlainString()
+                  + " due="
+                  + state.completedDue
+                  + " candidate="
+                  + receipt.id());
           return view(state);
         });
     return status();
@@ -505,7 +489,7 @@ public class ControlService {
                 state.recalculationErrorNotificationId = notificationId;
             }
           }
-          em.persist(new JournalEntry(now, "RECALCULATION_FAILED", null, error));
+          repository.appendJournal(now, "RECALCULATION_FAILED", null, error);
           return view(state);
         });
   }
@@ -516,33 +500,19 @@ public class ControlService {
   }
 
   private Long latestJournalId() {
-    return ((Number)
-            em.createNativeQuery("select coalesce(max(id), 0) from journal_entry")
-                .getSingleResult())
-        .longValue();
+    return repository.latestJournalId();
   }
 
   private boolean hasPublishedRecalculationError(ControlState state, String error) {
     long boundary = Objects.requireNonNullElse(state.recalculationPauseJournalBoundary, 0L);
     String ownerPrefix = error + "; обязательный пересчёт приостановлен\n";
-    return em
-        .createQuery(
-            "select j.detail from JournalEntry j where j.category=:category and j.id>:boundary",
-            String.class)
-        .setParameter("category", "NOTIFICATION_RECALCULATION_ERROR")
-        .setParameter("boundary", boundary)
-        .getResultList()
-        .stream()
+    return repository.journalDetailsAfter("NOTIFICATION_RECALCULATION_ERROR", boundary).stream()
         .anyMatch(detail -> detail.startsWith(ownerPrefix));
   }
 
   private static String capitalTimingError(Attempt attempt, long elapsed) {
-    long gap = attempt.mirrorReplyNanos() - attempt.sourceReplyNanos();
-    if (gap < 0 || gap > Duration.ofSeconds(3).toNanos())
-      return "Разрыв получения полных ответов превысил 3 секунды";
-    if (elapsed < 0 || elapsed > Duration.ofSeconds(5).toNanos())
-      return "Получение и сохранение оценок превысило 5 секунд";
-    return null;
+    return CapitalEvidenceRules.capitalTimingError(
+        attempt.sourceReplyNanos(), attempt.mirrorReplyNanos(), elapsed);
   }
 
   private static long capitalReceiptNanos(CapitalEvidence evidence, long requested, long returned) {
@@ -560,45 +530,13 @@ public class ControlService {
   }
 
   private static String capitalChronologyError(CapitalCandidateService.Receipt receipt) {
-    if (receipt.persistenceEarliest() == null
-        || receipt.persistenceLatest() == null
-        || receipt.persistenceLatest().isBefore(receipt.persistenceEarliest()))
-      return "Не подтверждён UTC-интервал долговечного сохранения коэффициента";
-    if (!latestDue(receipt.persistenceEarliest()).equals(latestDue(receipt.persistenceLatest())))
-      return "Интервал сохранения коэффициента пересекает 02:00 МСК; порядок относительно срока не подтверждён";
-    return null;
+    return CapitalEvidenceRules.capitalChronologyError(
+        receipt.persistenceEarliest(), receipt.persistenceLatest());
   }
 
   private String validatePair(CapitalEvidence source, CapitalEvidence mirror, Instant now) {
-    if (source == null
-        || mirror == null
-        || !source.compositionConfirmed()
-        || !mirror.compositionConfirmed()) return "Не подтверждён состав рублёвой оценки капитала";
-    if ((source.receivedMonotonicNanos() == null) != (mirror.receivedMonotonicNanos() == null))
-      return "Не подтверждена единая монотонная шкала ответов капитала";
-    if (!properties.sourceAccount().equals(source.accountId())
-        || !properties.mirrorAccount().equals(mirror.accountId()))
-      return "Оценки относятся к неверным счетам";
-    if (source.totalRub() == null || source.totalRub().signum() <= 0)
-      return "Капитал источника должен быть положительным";
-    if (mirror.totalRub() == null || mirror.totalRub().signum() < 0)
-      return "Капитал повторения отрицателен или неизвестен";
-    if (source.requestStarted() == null
-        || mirror.requestStarted() == null
-        || source.receivedAt() == null
-        || mirror.receivedAt() == null)
-      return "Не подтверждены метки получения полных оценок капитала";
-    Instant first =
-        source.requestStarted().isBefore(mirror.requestStarted())
-            ? source.requestStarted()
-            : mirror.requestStarted();
-    if (now.isBefore(first) || Duration.between(first, now).compareTo(Duration.ofSeconds(5)) > 0)
-      return "Получение и сохранение оценок превысило 5 секунд";
-    if (Duration.between(source.receivedAt(), mirror.receivedAt())
-            .abs()
-            .compareTo(Duration.ofSeconds(3))
-        > 0) return "Разрыв получения оценок превысил 3 секунды";
-    return null;
+    return CapitalEvidenceRules.validatePair(
+        source, mirror, now, properties.sourceAccount(), properties.mirrorAccount());
   }
 
   public Status stop() {
@@ -621,8 +559,7 @@ public class ControlService {
           s.recalculationPauseJournalBoundary = null;
           s.failedAttempts = 0;
           unsentIntents.getObject().discardUnsent("Общая ручная остановка до начала отправки");
-          em.persist(
-              new JournalEntry(clock.instant(), "MANUAL_STOP", null, "Остановить повторение"));
+          repository.appendJournal(clock.instant(), "MANUAL_STOP", null, "Остановить повторение");
           return view(s);
         });
   }
@@ -657,12 +594,11 @@ public class ControlService {
             s.observationBoundaryTrusted = bound.isPresent();
             s.resumeBoundaryTrusted = bound.isPresent();
             s.observationActivated = true;
-            em.persist(
-                new JournalEntry(
-                    clock.instant(),
-                    "OBSERVATION_ACTIVATED",
-                    null,
-                    "Успешное включение наблюдения; граница " + activated));
+            repository.appendJournal(
+                clock.instant(),
+                "OBSERVATION_ACTIVATED",
+                null,
+                "Успешное включение наблюдения; граница " + activated);
           }
           s.feedReady = ready;
         });
@@ -678,12 +614,8 @@ public class ControlService {
           s.feedReady = false;
           s.attemptId = null;
           s.attemptKind = null;
-          em.persist(
-              new JournalEntry(
-                  clock.instant(),
-                  "PROCESS_STARTED",
-                  null,
-                  "До торговых действий требуется сверка"));
+          repository.appendJournal(
+              clock.instant(), "PROCESS_STARTED", null, "До торговых действий требуется сверка");
           return view(s);
         });
   }
@@ -715,8 +647,8 @@ public class ControlService {
           notificationService.ignoreRestoredQueue();
           connectivity.restoredCopyOpened();
           invalidateInstrumentReconciliation();
-          em.persist(
-              new JournalEntry(clock.instant(), "BACKUP_RESTORED", null, "Только чтение и сверка"));
+          repository.appendJournal(
+              clock.instant(), "BACKUP_RESTORED", null, "Только чтение и сверка");
           return view(s);
         });
   }
@@ -737,11 +669,7 @@ public class ControlService {
               || limit.signum() <= 0)
             throw new IllegalStateException(
                 "Допуск требует работающего теневого режима, успешных проверок покупки и продажи, сверки и положительного предела RUB");
-          if (em.createQuery(
-                      "select count(i) from CopyIntent i where i.acceptanceAttempt=true and i.requestedLots>0 and i.acceptanceReconciled=false",
-                      Long.class)
-                  .getSingleResult()
-              > 0)
+          if (repository.unreconciledAcceptanceAttempts() > 0)
             throw new IllegalStateException(
                 "Предыдущая приёмочная попытка требует завершения и сверки");
           establishBoundary(s);
@@ -756,16 +684,13 @@ public class ControlService {
           s.permitIssuedAt = issued;
           s.permitId = UUID.randomUUID();
           s.permitEpoch++;
-          em.persist(
-              new JournalEntry(clock.instant(), "PERMIT_ISSUED", null, limit.toPlainString()));
+          repository.appendJournal(clock.instant(), "PERMIT_ISSUED", null, limit.toPlainString());
           return view(s);
         });
   }
 
   private void invalidateInstrumentReconciliation() {
-    for (var instrument :
-        em.createQuery("from InstrumentState order by instrumentId", InstrumentState.class)
-            .getResultList()) instrument.reconciled = false;
+    for (var instrument : repository.instruments()) instrument.reconciled = false;
   }
 
   public Status revokePermit() {
@@ -793,9 +718,8 @@ public class ControlService {
             s.permitId = permitId;
             s.permitIssuedAt = issuedAt;
             s.permitLimit = limit;
-            em.persist(
-                new JournalEntry(
-                    clock.instant(), "UNSENT_PERMIT_RESTORED", null, permitId.toString()));
+            repository.appendJournal(
+                clock.instant(), "UNSENT_PERMIT_RESTORED", null, permitId.toString());
           }
         });
   }
@@ -847,9 +771,7 @@ public class ControlService {
   }
 
   private boolean shadowQualified(ControlState s) {
-    return algorithms.current().equals(s.shadowVersion)
-        && s.shadowBuyChecked
-        && s.shadowSellChecked;
+    return s.shadowQualified(algorithms.current());
   }
 
   private void establishBoundary(ControlState s) {
@@ -865,14 +787,13 @@ public class ControlService {
       s.resumeBoundary = confirmed;
       s.resumeBoundaryTrusted = true;
     }
-    em.persist(
-        new JournalEntry(
-            clock.instant(),
-            "BOUNDARY_TIME_CONFIRMED",
-            null,
-            "После восстановления времени подтверждена граница "
-                + confirmed
-                + "; более ранние исполнения не допускаются"));
+    repository.appendJournal(
+        clock.instant(),
+        "BOUNDARY_TIME_CONFIRMED",
+        null,
+        "После восстановления времени подтверждена граница "
+            + confirmed
+            + "; более ранние исполнения не допускаются");
   }
 
   public void pauseInstrument(String instrument, String reason) {
@@ -886,7 +807,7 @@ public class ControlService {
           s.reason = reason;
           notifications.publish(
               "INSTRUMENT_PAUSED", instrument, clock.instant(), instrument + ": " + reason);
-          em.persist(new JournalEntry(clock.instant(), "INSTRUMENT_PAUSED", instrument, reason));
+          repository.appendJournal(clock.instant(), "INSTRUMENT_PAUSED", instrument, reason);
         });
   }
 
@@ -920,23 +841,15 @@ public class ControlService {
   }
 
   InstrumentState instrument(String id) {
-    InstrumentState s = em.find(InstrumentState.class, id, LockModeType.PESSIMISTIC_WRITE);
-    if (s == null) {
-      s = new InstrumentState(id);
-      em.persist(s);
-    }
-    return s;
+    return repository.lockInstrument(id);
   }
 
   static boolean running(ControlState s) {
-    return "SHADOW".equals(s.mode) || "AUTOMATIC".equals(s.mode);
+    return s.running();
   }
 
   public static LocalDate latestDue(Instant now) {
-    var local = now.atZone(MOSCOW);
-    return local.toLocalTime().isBefore(LocalTime.of(2, 0))
-        ? local.toLocalDate().minusDays(1)
-        : local.toLocalDate();
+    return CapitalEvidenceRules.latestDue(now);
   }
 
   public boolean mandatoryDue() {

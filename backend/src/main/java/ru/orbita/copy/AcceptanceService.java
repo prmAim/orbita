@@ -1,6 +1,5 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.EntityManager;
 import java.math.*;
 import java.time.*;
 import java.util.*;
@@ -16,7 +15,7 @@ import tools.jackson.databind.json.JsonMapper;
 /** Automatically replays saved natural executions using retained independent broker evidence. */
 @Service
 public class AcceptanceService {
-  private final EntityManager em;
+  private final AcceptanceRepository repository;
   private final TransactionTemplate tx;
   private final ControlService control;
   private final ObjectProvider<BrokerGateway> gateways;
@@ -27,7 +26,7 @@ public class AcceptanceService {
   private final JsonMapper json;
 
   public AcceptanceService(
-      EntityManager em,
+      AcceptanceRepository repository,
       TransactionTemplate tx,
       ControlService control,
       ObjectProvider<BrokerGateway> gateways,
@@ -36,7 +35,7 @@ public class AcceptanceService {
       OrbitaProperties properties,
       ru.orbita.valuation.RubValuation rubValuation,
       JsonMapper json) {
-    this.em = em;
+    this.repository = repository;
     this.tx = tx;
     this.control = control;
     this.gateways = gateways;
@@ -50,28 +49,10 @@ public class AcceptanceService {
   public void verifySavedShadow() {
     BrokerGateway gateway = gateways.getIfAvailable();
     for (String side : List.of("BUY", "SELL")) {
-      SourceExecutionEntity event =
-          tx.execute(
-              _ ->
-                  em.createQuery(
-                          "from SourceExecutionEntity where side=:side and coefficient is not null order by acceptedSequence,id",
-                          SourceExecutionEntity.class)
-                      .setParameter("side", side)
-                      .setMaxResults(1)
-                      .getResultStream()
-                      .findFirst()
-                      .orElse(null));
+      SourceExecutionState event = tx.execute(_ -> repository.firstAcceptedExecution(side));
       if (event == null) continue;
       boolean exists =
-          tx.execute(
-                  _ ->
-                      em.createQuery(
-                              "select count(c) from ShadowCheck c where c.executionId=:id and c.algorithmVersion=:version and c.executionMatches=true and c.calculationMatches=true",
-                              Long.class)
-                          .setParameter("id", event.id)
-                          .setParameter("version", algorithms.current())
-                          .getSingleResult())
-              > 0;
+          tx.execute(_ -> repository.successfulChecks(event.id, algorithms.current())) > 0;
       if (exists) {
         control.shadowChecked(algorithms.current(), side, true);
         continue;
@@ -96,10 +77,12 @@ public class AcceptanceService {
                   e -> e.accountId().equals(event.accountId) && e.tradeId().equals(event.tradeId))
               .toList();
       boolean identity =
-          history.complete() && exact.size() == 1 && matches(event, exact.getFirst());
+          history.complete()
+              && exact.size() == 1
+              && AcceptanceRules.matches(event, exact.getFirst());
       tx.executeWithoutResult(
           _ -> {
-            var row = em.find(SourceExecutionEntity.class, event.id);
+            var row = repository.execution(event.id);
             Rational previous = prefix(row);
             Rational ratio = CopyService.exactCoefficient(row);
             long expected = previous.add(ratio.multiply(row.lots)).floor() - previous.floor();
@@ -129,9 +112,9 @@ public class AcceptanceService {
                     + replayLots
                     + "; исторически сохранённый="
                     + row.newLots;
-            em.persist(check);
+            repository.addCheck(check);
             control.shadowChecked(algorithms.current(), side, identity && calculation);
-            em.persist(
+            repository.appendJournal(
                 new JournalEntry(
                     clock.instant(), "SHADOW_CHECK", row.instrumentId, check.view().toString()));
           });
@@ -139,30 +122,14 @@ public class AcceptanceService {
   }
 
   private History savedHistory(String executionId) {
-    String saved =
-        tx.execute(
-            _ ->
-                em.createQuery(
-                        "select c.independentHistory from ShadowCheck c where c.executionId=:id and c.executionMatches=true and c.independentHistory is not null order by c.checkedAt,c.id",
-                        String.class)
-                    .setParameter("id", executionId)
-                    .setMaxResults(1)
-                    .getResultStream()
-                    .findFirst()
-                    .orElse(null));
+    String saved = tx.execute(_ -> repository.savedHistory(executionId));
     return saved == null ? null : json.readValue(saved, History.class);
   }
 
   public void verifyLive() {
     BrokerGateway gateway = gateways.getIfAvailable();
     if (gateway == null) return;
-    var candidates =
-        tx.execute(
-            _ ->
-                em.createQuery(
-                        "from CopyIntent where acceptanceAttempt=true and status='FINAL' and executedLots>0 and actualCommission is not null",
-                        CopyIntent.class)
-                    .getResultList());
+    var candidates = tx.execute(_ -> repository.liveCandidates());
     for (var intent : candidates) {
       var request =
           new OrderRequest(
@@ -180,26 +147,10 @@ public class AcceptanceService {
         continue;
       }
       boolean matches =
-          independent.known()
-              && properties.mirrorAccount().equals(independent.accountId())
-              && intent.instrumentId.equals(independent.instrumentId())
-              && intent.executedLots == independent.lotsExecuted()
-              && independent.side() == Side.valueOf(intent.side)
-              && independent.fills().stream()
-                      .map(Fill::lots)
-                      .reduce(BigDecimal.ZERO, BigDecimal::add)
-                      .compareTo(BigDecimal.valueOf(intent.executedLots))
-                  == 0;
+          AcceptanceRules.liveMatches(intent, independent, properties.mirrorAccount());
       if (!matches || intent.permittedRubLimit == null) continue;
       Instrument instrument = gateway.instrument(intent.instrumentId);
-      BigDecimal executedPrincipal =
-          independent.fills().stream()
-              .map(
-                  f ->
-                      f.lots()
-                          .multiply(BigDecimal.valueOf(instrument.lotSize()))
-                          .multiply(f.price()))
-              .reduce(BigDecimal.ZERO, BigDecimal::add);
+      BigDecimal executedPrincipal = AcceptanceRules.executedPrincipal(independent, instrument);
       CommissionEvidence fee = gateway.commission(request);
       Instant from =
           independent.fills().stream().map(Fill::executedAt).min(Instant::compareTo).orElse(null);
@@ -219,17 +170,12 @@ public class AcceptanceService {
       tx.executeWithoutResult(
           _ -> {
             control.confirmLiveAcceptance();
-            long recorded =
-                em.createQuery(
-                        "select count(j) from JournalEntry j where category='LIVE_ACCEPTED' and detail=:id",
-                        Long.class)
-                    .setParameter("id", intent.id.toString())
-                    .getSingleResult();
+            long recorded = repository.liveAcceptanceRecords(intent.id.toString());
             if (recorded == 0) {
-              em.persist(
+              repository.appendJournal(
                   new JournalEntry(
                       clock.instant(), "LIVE_ACCEPTED", intent.instrumentId, intent.id.toString()));
-              em.persist(
+              repository.appendJournal(
                   new JournalEntry(
                       clock.instant(),
                       "LIVE_COST_VERIFIED",
@@ -249,15 +195,7 @@ public class AcceptanceService {
   }
 
   public List<ShadowCheck.View> checks() {
-    return tx.execute(
-        _ ->
-            em
-                .createQuery("from ShadowCheck order by checkedAt desc,id", ShadowCheck.class)
-                .setMaxResults(100)
-                .getResultList()
-                .stream()
-                .map(ShadowCheck::view)
-                .toList());
+    return tx.execute(_ -> repository.recentChecks().stream().map(ShadowCheck::view).toList());
   }
 
   public record Replay(
@@ -283,7 +221,7 @@ public class AcceptanceService {
 
   /** Read-only server-transfer proof; this never accepts input or creates a trading intent. */
   public Replay replayVerified(String executionId) {
-    SourceExecutionEntity e = tx.execute(_ -> em.find(SourceExecutionEntity.class, executionId));
+    SourceExecutionState e = tx.execute(_ -> repository.execution(executionId));
     if (e == null || e.coefficient == null || e.executedAt == null)
       throw new IllegalArgumentException("Нет принятого исходного исполнения для теневой проверки");
     BrokerGateway gateway = gateways.getIfAvailable();
@@ -294,7 +232,8 @@ public class AcceptanceService {
         history.executions().stream()
             .filter(row -> e.accountId.equals(row.accountId()) && e.tradeId.equals(row.tradeId()))
             .toList();
-    boolean identity = history.complete() && exact.size() == 1 && matches(e, exact.getFirst());
+    boolean identity =
+        history.complete() && exact.size() == 1 && AcceptanceRules.matches(e, exact.getFirst());
     Rational previous = tx.execute(_ -> prefix(e));
     Rational ratio = CopyService.exactCoefficient(e);
     long expected = CopyCalculation.increment(previous, e.lots, ratio);
@@ -322,31 +261,13 @@ public class AcceptanceService {
         exact.toString());
   }
 
-  private Rational prefix(SourceExecutionEntity e) {
+  private Rational prefix(SourceExecutionState e) {
     return prefixRows(e).stream()
         .map(row -> CopyService.exactCoefficient(row).multiply(row.lots))
         .reduce(Rational.ZERO, Rational::add);
   }
 
-  private List<SourceExecutionEntity> prefixRows(SourceExecutionEntity e) {
-    return em.createQuery(
-            "from SourceExecutionEntity e where e.accountId=:account and e.sourceOrderId=:order and e.acceptedSequence<:sequence and e.acceptedSequence>0 order by e.acceptedSequence,e.id",
-            SourceExecutionEntity.class)
-        .setParameter("account", e.accountId)
-        .setParameter("order", e.sourceOrderId)
-        .setParameter("sequence", e.acceptedSequence)
-        .getResultList();
-  }
-
-  private static boolean matches(SourceExecutionEntity e, SourceExecution actual) {
-    return (actual.sourceOrderId() == null
-            || actual.sourceOrderId().isBlank()
-            || e.sourceOrderId.equals(actual.sourceOrderId()))
-        && e.instrumentId.equals(actual.instrumentId())
-        && e.side.equals(actual.side().name())
-        && e.lots.compareTo(actual.lots()) == 0
-        && e.price.compareTo(actual.price()) == 0
-        && e.currency.equalsIgnoreCase(actual.currency())
-        && e.executedAt.equals(actual.executedAt());
+  private List<SourceExecutionState> prefixRows(SourceExecutionState e) {
+    return repository.acceptedPrefix(e.accountId, e.sourceOrderId, e.acceptedSequence);
   }
 }
