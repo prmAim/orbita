@@ -1,28 +1,85 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.*;
 import java.time.Instant;
 
-@Entity
-@Table(name = "mirror_trade_receipt")
 public class MirrorTradeReceipt {
-  @Id String id;
+  String id;
 
-  @Column(nullable = false)
   String instrumentId;
 
-  @Column(nullable = false)
   String side;
 
-  @Column(nullable = false)
   long lots;
 
-  @Column(nullable = false)
   Instant executedAt;
 
   long manualLotsApplied;
   long copiedLotsApplied;
   String sourceCycleId;
 
-  protected MirrorTradeReceipt() {}
+  public MirrorTradeReceipt() {}
+
+  public String getId() {
+    return id;
+  }
+
+  public void setId(String value) {
+    id = value;
+  }
+
+  public String getInstrumentId() {
+    return instrumentId;
+  }
+
+  public void setInstrumentId(String value) {
+    instrumentId = value;
+  }
+
+  public String getSide() {
+    return side;
+  }
+
+  public void setSide(String value) {
+    side = value;
+  }
+
+  public long getLots() {
+    return lots;
+  }
+
+  public void setLots(long value) {
+    lots = value;
+  }
+
+  public Instant getExecutedAt() {
+    return executedAt;
+  }
+
+  public void setExecutedAt(Instant value) {
+    executedAt = value;
+  }
+
+  public long getManualLotsApplied() {
+    return manualLotsApplied;
+  }
+
+  public void setManualLotsApplied(long value) {
+    manualLotsApplied = value;
+  }
+
+  public long getCopiedLotsApplied() {
+    return copiedLotsApplied;
+  }
+
+  public void setCopiedLotsApplied(long value) {
+    copiedLotsApplied = value;
+  }
+
+  public String getSourceCycleId() {
+    return sourceCycleId;
+  }
+
+  public void setSourceCycleId(String value) {
+    sourceCycleId = value;
+  }
 }

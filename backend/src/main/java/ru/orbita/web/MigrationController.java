@@ -1,11 +1,10 @@
 package ru.orbita.web;
 
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.Size;
 import java.util.List;
 import org.springframework.web.bind.annotation.*;
 import ru.orbita.operations.MigrationService;
+import ru.orbita.operations.api.dto.*;
 
 @RestController
 @RequestMapping("/api/migration")
@@ -17,19 +16,17 @@ final class MigrationController {
   }
 
   @PostMapping("/manifest")
-  MigrationService.Manifest export(@Valid @RequestBody Execution request) {
-    return migration.exportManifest(request.executionId());
+  ManifestResponse export(@Valid @RequestBody ExportManifestRequest request) {
+    return ManifestResponse.from(migration.exportManifest(request.executionId()));
   }
 
   @PostMapping("/verify")
-  MigrationService.Verification compare(@RequestBody MigrationService.Manifest manifest) {
-    return migration.compare(manifest);
+  MigrationVerificationResponse compare(@RequestBody VerifyManifestRequest manifest) {
+    return MigrationVerificationResponse.from(migration.compare(manifest.toManifest()));
   }
 
   @GetMapping("/verifications")
-  List<MigrationService.Verification> list() {
-    return migration.verifications();
+  List<MigrationVerificationResponse> list() {
+    return migration.verifications().stream().map(MigrationVerificationResponse::from).toList();
   }
-
-  record Execution(@NotBlank @Size(max = 500) String executionId) {}
 }

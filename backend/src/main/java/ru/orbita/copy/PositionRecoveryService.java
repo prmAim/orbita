@@ -1,6 +1,5 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.EntityManager;
 import java.math.*;
 import java.time.Clock;
 import java.util.*;
@@ -13,7 +12,7 @@ import ru.orbita.notifications.NotificationPublisher;
 /** Connects the confirmed recovery cases to the same durable intents used for ordinary trading. */
 @Service
 public class PositionRecoveryService {
-  private final EntityManager em;
+  private final PositionRecoveryRepository repository;
   private final TransactionTemplate tx;
   private final ControlService control;
   private final Clock clock;
@@ -21,13 +20,13 @@ public class PositionRecoveryService {
   private final NotificationPublisher notifications;
 
   public PositionRecoveryService(
-      EntityManager em,
+      PositionRecoveryRepository repository,
       TransactionTemplate tx,
       ControlService control,
       Clock clock,
       ru.orbita.control.TimeAuthority time,
       NotificationPublisher notifications) {
-    this.em = em;
+    this.repository = repository;
     this.tx = tx;
     this.control = control;
     this.clock = clock;
@@ -39,24 +38,15 @@ public class PositionRecoveryService {
     tx.executeWithoutResult(
         _ -> {
           if (!control.gate().reconciled()) return;
-          var rows =
-              em.createQuery(
-                      "from SourceExecutionEntity where executedAt is not null order by instrumentId,executedAt,id",
-                      SourceExecutionEntity.class)
-                  .getResultList();
-          Map<String, List<SourceExecutionEntity>> groups = new LinkedHashMap<>();
+          var rows = repository.orderedExecutions();
+          Map<String, List<SourceExecutionState>> groups = new LinkedHashMap<>();
           rows.forEach(e -> groups.computeIfAbsent(e.instrumentId, _ -> new ArrayList<>()).add(e));
           for (var entry : groups.entrySet()) recoverInstrument(entry.getKey(), entry.getValue());
         });
   }
 
-  private void recoverInstrument(String instrument, List<SourceExecutionEntity> events) {
-    if (em.createQuery(
-                "select count(r) from MirrorTradeReceipt r where r.instrumentId=:instrument and r.copiedLotsApplied<>0 and r.sourceCycleId is null",
-                Long.class)
-            .setParameter("instrument", instrument)
-            .getSingleResult()
-        > 0) {
+  private void recoverInstrument(String instrument, List<SourceExecutionState> events) {
+    if (repository.unattributedManualReductions(instrument) > 0) {
       control.instrumentReconciled(
           instrument,
           true,
@@ -69,7 +59,7 @@ public class PositionRecoveryService {
             || control.instruments().stream()
                 .anyMatch(s -> s.instrumentId().equals(instrument) && s.waiting());
     boolean proven = true;
-    List<SourceExecutionEntity> cycle = new ArrayList<>();
+    List<SourceExecutionState> cycle = new ArrayList<>();
     BigDecimal balance = BigDecimal.ZERO;
     for (var event : events) {
       if (!cycle.isEmpty()
@@ -98,7 +88,7 @@ public class PositionRecoveryService {
     if (!cycle.isEmpty() && reordered)
       proven = processCycle(instrument, cycle, false, true) && proven;
     if (reordered) {
-      var position = em.find(MirrorPosition.class, instrument);
+      var position = repository.position(instrument);
       boolean snapshot =
           position != null && position.brokerLots != null && position.brokerInventoryQualified;
       boolean matches =
@@ -128,13 +118,9 @@ public class PositionRecoveryService {
   }
 
   private boolean processCycle(
-      String instrument, List<SourceExecutionEntity> events, boolean closed, boolean reordered) {
+      String instrument, List<SourceExecutionState> events, boolean closed, boolean reordered) {
     List<String> ids = events.stream().map(e -> e.id).toList();
-    var intents =
-        em.createQuery(
-                "from CopyIntent where executionId in :ids order by createdAt,id", CopyIntent.class)
-            .setParameter("ids", ids)
-            .getResultList();
+    var intents = repository.cycleIntents(ids);
     if (intents.stream()
         .anyMatch(
             i ->
@@ -144,19 +130,14 @@ public class PositionRecoveryService {
             instrument, true, false, "Сначала отмена и окончательная сверка прежних заявок");
       return false;
     }
-    List<SourceExecutionEntity> buys = events.stream().filter(e -> "BUY".equals(e.side)).toList();
-    List<SourceExecutionEntity> sells = events.stream().filter(e -> "SELL".equals(e.side)).toList();
+    List<SourceExecutionState> buys = events.stream().filter(e -> "BUY".equals(e.side)).toList();
+    List<SourceExecutionState> sells = events.stream().filter(e -> "SELL".equals(e.side)).toList();
     if (sells.isEmpty()) return true;
     if (!closed && buys.stream().anyMatch(e -> e.coefficient == null)) return false;
-    SourceExecutionEntity sale = sells.getLast();
+    SourceExecutionState sale = sells.getLast();
     long actual =
         intents.stream().mapToLong(i -> i.executedLots * ("BUY".equals(i.side) ? 1 : -1)).sum();
-    actual +=
-        em.createQuery(
-                "select coalesce(sum(r.copiedLotsApplied),0) from MirrorTradeReceipt r where r.sourceCycleId=:cycle",
-                Long.class)
-            .setParameter("cycle", events.getFirst().id)
-            .getSingleResult();
+    actual += repository.appliedManualLots(events.getFirst().id);
     if (closed
         && actual > 0
         && "SKIPPED".equals(sale.disposition)
@@ -193,36 +174,16 @@ public class PositionRecoveryService {
           "История вне согласованного узкого случая пропорционального восстановления");
       return false;
     }
-    var retained =
-        PositionRecovery.retainedSequentially(
-            events.stream()
-                .map(
-                    e ->
-                        new PositionRecovery.Step(
-                            e.id,
-                            e.sourceOrderId,
-                            "BUY".equals(e.side),
-                            e.lots,
-                            "BUY".equals(e.side) && e.coefficient != null
-                                ? CopyService.exactCoefficient(e)
-                                : Rational.ZERO))
-                .toList());
-    var retainedLots = PositionRecovery.allocateRetainedLots(retained);
-    long target = retainedLots.values().stream().mapToLong(Long::longValue).sum();
-    var result =
-        new PositionRecovery.Result(
-            target,
-            Math.max(0, target - actual),
-            Math.max(0, actual - target),
-            retained.stream().map(r -> r.contribution().decimal(100)).toList(),
-            closed ? "CLOSED" : "PROPORTIONAL_REMAINDER");
+    var targets = RecoveryTargets.calculate(events, actual, closed);
+    var retainedLots = targets.retainedLots();
+    var result = targets.result();
     if (closed
         && actual > 0
         && "ACCEPTED".equals(sale.disposition)
         && intents.stream().noneMatch(i -> i.executionId.equals(sale.id))) {
-      var fullClose = CopyIntent.fromExecution(sale, actual, clock.instant());
+      var fullClose = CopyIntent.fromExecution(intentExecution(sale), actual, clock.instant());
       fullClose.fullClose = true;
-      em.persist(fullClose);
+      repository.addIntent(fullClose);
       intents.add(fullClose);
     }
     // Only a new reordered input or an unsent full-close decision may change an intent.
@@ -272,13 +233,14 @@ public class PositionRecoveryService {
           finalSkip(i, "Объём учтён единой корректирующей продажей", false);
     } else {
       for (int index = 0; index < buys.size(); index++) {
-        SourceExecutionEntity buy = buys.get(index);
+        SourceExecutionState buy = buys.get(index);
         long retainedQuantity = retainedLots.getOrDefault(buy.id, 0L);
         if (retainedQuantity > 0
             && "ACCEPTED".equals(buy.disposition)
             && intents.stream().noneMatch(i -> i.executionId.equals(buy.id))) {
-          var newWhole = CopyIntent.fromExecution(buy, retainedQuantity, clock.instant());
-          em.persist(newWhole);
+          var newWhole =
+              CopyIntent.fromExecution(intentExecution(buy), retainedQuantity, clock.instant());
+          repository.addIntent(newWhole);
           intents.add(newWhole);
         }
         for (var i : intents)
@@ -303,7 +265,7 @@ public class PositionRecoveryService {
           finalSkip(i, "Проданная исходная доля уже учтена в уменьшенных покупках", false);
     }
     events.forEach(e -> e.requiresRecovery = false);
-    em.persist(
+    repository.appendJournal(
         new JournalEntry(
             clock.instant(),
             "POSITION_RECOVERY",
@@ -332,5 +294,17 @@ public class PositionRecoveryService {
           clock.instant(),
           TradeNotificationText.finalSkip(
               i.instrumentId, i.side, i.executedLots, i.lots, i.skippedLots, reason));
+  }
+
+  private static CopyIntent.Execution intentExecution(SourceExecutionState event) {
+    return new CopyIntent.Execution(
+        event.id,
+        event.instrumentId,
+        event.sourceOrderId,
+        event.side,
+        event.currency,
+        event.price,
+        event.executedAt,
+        event.receivedSequence);
   }
 }

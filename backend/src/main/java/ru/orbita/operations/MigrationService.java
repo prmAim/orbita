@@ -5,7 +5,6 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.HexFormat;
@@ -13,7 +12,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -24,23 +22,25 @@ import ru.orbita.copy.AcceptanceService;
 /** R127: independently read the saved execution and compare a journal prefix without trading. */
 @Service
 public class MigrationService {
-  private final JdbcTemplate db;
+  private final MigrationRepository repository;
   private final AcceptanceService acceptance;
   private final OrbitaProperties properties;
   private final Clock clock;
   private final TransactionTemplate snapshot;
+  private final TransactionTemplate verificationWrite;
 
   public MigrationService(
-      JdbcTemplate db,
+      MigrationRepository repository,
       AcceptanceService acceptance,
       OrbitaProperties properties,
       Clock clock,
       PlatformTransactionManager manager) {
-    this.db = db;
+    this.repository = repository;
     this.acceptance = acceptance;
     this.properties = properties;
     this.clock = clock;
     this.snapshot = new TransactionTemplate(manager);
+    this.verificationWrite = new TransactionTemplate(manager);
     snapshot.setReadOnly(true);
     snapshot.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
   }
@@ -71,16 +71,14 @@ public class MigrationService {
   }
 
   public Manifest exportManifest(String executionId) {
-    if (!Boolean.TRUE.equals(
-        db.queryForObject("select live_accepted from control_state where id=1", Boolean.class)))
+    if (!repository.liveAccepted())
       throw new IllegalStateException("Сначала требуется живая приёмка на ПК");
     var replay = acceptance.replayVerified(executionId);
     if (!replay.executionMatches() || !replay.calculationMatches())
       throw new IllegalStateException("История и теневой расчёт не подтверждены");
     return snapshot.execute(
         status -> {
-          long boundary =
-              db.queryForObject("select coalesce(max(id),0) from journal_entry", Long.class);
+          long boundary = repository.journalBoundary();
           return new Manifest(
               1,
               replay.executionId(),
@@ -149,52 +147,49 @@ public class MigrationService {
                   detail);
             });
     Objects.requireNonNull(proof);
-    db.update(
-        "insert into migration_verification(id,checked_at,manifest_hash,execution_id,journal_matches,settings_match,execution_matches,calculation_matches,detail) values(?,?,?,?,?,?,?,?,?)",
-        proof.id(),
-        Timestamp.from(proof.checkedAt()),
-        proof.manifestHash(),
-        source.executionId(),
-        proof.journalMatches(),
-        proof.settingsMatches(),
-        proof.executionMatches(),
-        proof.calculationMatches(),
-        proof.detail());
+    verificationWrite.executeWithoutResult(
+        status ->
+            repository.saveVerification(
+                source.executionId(),
+                new MigrationRepository.VerificationRecord(
+                    proof.id(),
+                    proof.checkedAt(),
+                    proof.manifestHash(),
+                    proof.journalMatches(),
+                    proof.settingsMatches(),
+                    proof.executionMatches(),
+                    proof.calculationMatches(),
+                    proof.detail())));
     return proof;
   }
 
   public List<Verification> verifications() {
-    return db.query(
-        "select id,checked_at,manifest_hash,journal_matches,settings_match,execution_matches,calculation_matches,detail from migration_verification order by checked_at desc,id desc limit 100",
-        (rs, n) ->
-            new Verification(
-                rs.getObject(1, UUID.class),
-                rs.getTimestamp(2).toInstant(),
-                rs.getString(3),
-                rs.getBoolean(4),
-                rs.getBoolean(5),
-                rs.getBoolean(6),
-                rs.getBoolean(7),
-                rs.getString(8)));
+    return repository.verifications().stream()
+        .map(
+            row ->
+                new Verification(
+                    row.id(),
+                    row.checkedAt(),
+                    row.manifestHash(),
+                    row.journalMatches(),
+                    row.settingsMatches(),
+                    row.executionMatches(),
+                    row.calculationMatches(),
+                    row.detail()))
+        .toList();
   }
 
   private String journalHash(long boundary) {
-    return db.query(
-        "select id,occurred_at,category,instrument,detail from journal_entry where id<=? order by id",
-        rs -> {
-          var hash = sha256();
-          while (rs.next())
-            for (Object field :
-                new Object[] {
-                  rs.getLong(1),
-                  rs.getTimestamp(2).toInstant(),
-                  rs.getString(3),
-                  rs.getString(4),
-                  rs.getString(5)
-                }) update(hash, field);
-          return HexFormat.of().formatHex(hash.digest());
-        },
-        boundary);
+    var hash = sha256();
+    repository.visitJournal(
+        boundary,
+        entry -> {
+          for (Object field :
+              new Object[] {
+                entry.id(), entry.occurredAt(), entry.category(), entry.instrument(), entry.detail()
+              }) update(hash, field);
+        });
+    return HexFormat.of().formatHex(hash.digest());
   }
 
   private String settingsHash() {

@@ -3,42 +3,48 @@ package ru.orbita.account;
 import static ru.orbita.account.AccountReadService.*;
 
 import java.math.*;
-import java.sql.Timestamp;
 import java.time.*;
 import java.util.*;
-import org.springframework.jdbc.core.JdbcTemplate;
+import ru.orbita.account.AccountLedgerRepository.*;
 import ru.orbita.broker.*;
 
 /** Materializes explicit read evidence; never creates a trading fact or inferred allocation. */
 final class AccountProjection {
-  private final AccountReadStore store;
-  private final JdbcTemplate db;
+  private final AccountReadRepository store;
+  private final AccountLedgerRepository ledger;
+  private final AccountDocumentCodec codec;
   private final String account;
   private final Clock clock;
-  private final Map<String, Map<String, Object>> securities = new HashMap<>(),
-      states = new HashMap<>(),
-      positions = new HashMap<>(),
-      sources = new LinkedHashMap<>();
+  private final Map<String, Map<String, Object>> securities = new HashMap<>();
+  private final Map<String, InstrumentState> states = new HashMap<>();
+  private final Map<String, Position> positions = new HashMap<>();
+  private final Map<String, SourceExecution> sources = new LinkedHashMap<>();
   private final Map<String, Map<String, Object>> orders = new LinkedHashMap<>(),
       fills = new LinkedHashMap<>();
-  private final Map<String, Map<String, Object>> intents = new LinkedHashMap<>();
-  private final List<Map<String, Object>> receipts;
+  private final Map<String, Intent> intents = new LinkedHashMap<>();
+  private final List<Receipt> receipts;
 
   private record SkipEvidence(String reason, String journalId) {}
 
   private final Map<String, SkipEvidence> skipEvidence = new HashMap<>();
   private final Set<String> ambiguousSkips = new HashSet<>();
-  private final Map<String, AccountReadStore.Document> rawSecurities = new HashMap<>();
-  private final Map<String, List<Map<String, Object>>> durableFills = new HashMap<>();
+  private final Map<String, AccountReadRepository.Document> rawSecurities = new HashMap<>();
+  private final Map<String, List<Fill>> durableFills = new HashMap<>();
 
-  AccountProjection(AccountReadStore store, JdbcTemplate db, String account, Clock clock) {
+  AccountProjection(
+      AccountReadRepository store,
+      AccountLedgerRepository ledger,
+      AccountDocumentCodec codec,
+      String account,
+      Clock clock) {
     this.store = store;
-    this.db = db;
+    this.ledger = ledger;
+    this.codec = codec;
     this.account = account;
     this.clock = clock;
-    receipts = db.queryForList("select * from mirror_trade_receipt");
-    for (var fill : db.queryForList("select * from broker_fill order by executed_at,id"))
-      durableFills.computeIfAbsent(text(fill, "intent_id"), _ -> new ArrayList<>()).add(fill);
+    receipts = ledger.receipts();
+    for (var fill : ledger.fills())
+      durableFills.computeIfAbsent(fill.intentId(), _ -> new ArrayList<>()).add(fill);
   }
 
   void rebuild() {
@@ -46,14 +52,10 @@ final class AccountProjection {
       securities.put(d.id(), d.data());
       rawSecurities.put(d.id(), d);
     }
-    for (var row : db.queryForList("select * from instrument_state"))
-      states.put(text(row, "instrument_id"), row);
-    for (var row : db.queryForList("select * from mirror_position"))
-      positions.put(text(row, "instrument_id"), row);
-    for (var row : db.queryForList("select * from source_execution order by executed_at,id"))
-      sources.put(text(row, "id"), row);
-    for (var row : db.queryForList("select * from copy_intent order by created_at,id"))
-      intents.put(text(row, "id"), row);
+    for (var row : ledger.states()) states.put(row.instrumentId(), row);
+    for (var row : ledger.positions()) positions.put(row.instrumentId(), row);
+    for (var row : ledger.sources()) sources.put(row.id(), row);
+    for (var row : ledger.intents()) intents.put(row.id(), row);
     loadSkipEvidence();
     var bankOrders = store.documents(account, "BANK_ORDER");
     var consumed = new HashSet<String>();
@@ -62,9 +64,9 @@ final class AccountProjection {
           bankOrders.stream()
               .filter(
                   d ->
-                      text(d.data(), "requestId").equals(text(intent, "id"))
-                          || !text(intent, "broker_order_id").isBlank()
-                              && d.id().equals(text(intent, "broker_order_id")))
+                      text(d.data(), "requestId").equals(Objects.toString(intent.id(), ""))
+                          || !Objects.toString(intent.brokerOrderId(), "").isBlank()
+                              && d.id().equals(Objects.toString(intent.brokerOrderId(), "")))
               .toList();
       var bank = matching.size() == 1 ? matching.getFirst() : null;
       if (bank != null) consumed.add(bank.id());
@@ -86,45 +88,50 @@ final class AccountProjection {
     assets();
   }
 
-  private void makeOrder(
-      AccountReadStore.Document bank, Map<String, Object> intent, boolean ambiguous) {
-    var raw = bank == null ? null : store.convert(bank.data(), AccountRead.Order.class);
-    String id = intent == null ? encoded("order", bank.id()) : "intent:" + text(intent, "id");
-    String instrument = raw == null ? text(intent, "instrument_id") : raw.instrumentId();
-    String side = raw == null ? text(intent, "side") : raw.side().name();
-    String brokerId = raw == null ? nullable(intent, "broker_order_id") : raw.brokerOrderId();
-    long requested =
-        raw == null ? number(intent, "requested_lots").longValue() : raw.lotsRequested();
-    if (raw == null && requested == 0) requested = number(intent, "lots").longValue();
-    long executed = raw == null ? number(intent, "executed_lots").longValue() : raw.lotsExecuted();
-    if (intent != null) executed = Math.max(executed, number(intent, "executed_lots").longValue());
-    String status = raw == null ? text(intent, "status") : raw.status().name();
-    boolean cancellation =
-        intent != null && Boolean.TRUE.equals(intent.get("cancellation_pending"));
+  private void makeOrder(AccountReadRepository.Document bank, Intent intent, boolean ambiguous) {
+    var raw = bank == null ? null : codec.convert(bank.data(), AccountRead.Order.class);
+    String id =
+        intent == null
+            ? encoded("order", bank.id())
+            : "intent:" + Objects.toString(intent.id(), "");
+    String instrument =
+        raw == null ? Objects.toString(intent.instrumentId(), "") : raw.instrumentId();
+    String side = raw == null ? Objects.toString(intent.side(), "") : raw.side().name();
+    String brokerId = raw == null ? intent.brokerOrderId() : raw.brokerOrderId();
+    long requested = raw == null ? number(intent.requestedLots()).longValue() : raw.lotsRequested();
+    if (raw == null && requested == 0) requested = number(intent.lots()).longValue();
+    long executed = raw == null ? number(intent.executedLots()).longValue() : raw.lotsExecuted();
+    if (intent != null) executed = Math.max(executed, number(intent.executedLots()).longValue());
+    String status = raw == null ? Objects.toString(intent.status(), "") : raw.status().name();
+    boolean cancellation = intent != null && Boolean.TRUE.equals(intent.cancellationPending());
     if (intent != null
-        && Set.of("SEND_STARTED", "UNKNOWN", "CANCEL_STARTED").contains(text(intent, "status")))
-      status = text(intent, "status");
+        && Set.of("SEND_STARTED", "UNKNOWN", "CANCEL_STARTED")
+            .contains(Objects.toString(intent.status(), "")))
+      status = Objects.toString(intent.status(), "");
     if (cancellation) status = "CANCEL_STARTED";
     if (intent != null
-        && Set.of("FINAL", "RETRIED", "SHADOW", "HALTED").contains(text(intent, "status")))
-      status = text(intent, "status");
+        && Set.of("FINAL", "RETRIED", "SHADOW", "HALTED")
+            .contains(Objects.toString(intent.status(), "")))
+      status = Objects.toString(intent.status(), "");
     var rowFills = new ArrayList<Map<String, Object>>();
     if (raw != null) for (var fill : raw.fills()) rowFills.add(fillView(id, fill));
     if (intent != null)
-      for (var fill : durableFills.getOrDefault(text(intent, "id"), List.of())) {
+      for (var fill : durableFills.getOrDefault(Objects.toString(intent.id(), ""), List.of())) {
         var price =
             new AccountRead.Price(
-                number(fill, "price"), text(fill, "currency"), "currency per instrument unit");
+                number(fill.price()),
+                Objects.toString(fill.currency(), ""),
+                "currency per instrument unit");
         var execution =
             new AccountRead.Execution(
-                text(fill, "trade_id"),
+                Objects.toString(fill.tradeId(), ""),
                 brokerId,
                 instrument,
                 BrokerGateway.Side.valueOf(side),
-                number(fill, "lots"),
+                number(fill.lots()),
                 "lots",
                 price,
-                instant(fill.get("executed_at")),
+                instant(fill.executedAt()),
                 null,
                 "Durable broker_fill attached to registered intent");
         var old =
@@ -145,22 +152,23 @@ final class AccountProjection {
                             .compareTo(BigDecimal.valueOf(executed))
                         == 0
                     && !Set.of("UNKNOWN", "SEND_STARTED", "CANCEL_STARTED").contains(status)
-                : raw.fillsComplete() || intent != null && text(intent, "status").equals("FINAL"))
+                : raw.fillsComplete()
+                    || intent != null && Objects.toString(intent.status(), "").equals("FINAL"))
             && rowFills.stream()
                     .map(f -> number(f, "lots"))
                     .reduce(BigDecimal.ZERO, BigDecimal::add)
                     .compareTo(BigDecimal.valueOf(executed))
                 == 0;
     String origin = intent != null ? "ORBITA" : manual(rowFills) ? "MANUAL" : "UNKNOWN";
-    String source = intent == null ? null : text(intent, "execution_id");
+    String source = intent == null ? null : Objects.toString(intent.executionId(), "");
     var security = securities.getOrDefault(instrument, Map.of());
     var limit =
         raw == null
-            ? (intent.get("limit_price") == null
+            ? (intent.limitPrice() == null
                 ? null
                 : price(
-                    number(intent, "limit_price"),
-                    text(intent, "currency"),
+                    number(intent.limitPrice()),
+                    Objects.toString(intent.currency(), ""),
                     "currency per instrument unit",
                     "CONFIRMED",
                     null))
@@ -174,8 +182,7 @@ final class AccountProjection {
                     null);
     var created =
         raw == null
-            ? instant(
-                intent.get("sent_at") != null ? intent.get("sent_at") : intent.get("created_at"))
+            ? instant(intent.sentAt() != null ? intent.sentAt() : intent.createdAt())
             : raw.createdAt();
     var row =
         fields(
@@ -184,7 +191,7 @@ final class AccountProjection {
             "brokerOrderId",
             brokerId,
             "requestId",
-            raw == null ? text(intent, "id") : raw.requestId(),
+            raw == null ? Objects.toString(intent.id(), "") : raw.requestId(),
             "instrumentId",
             instrument,
             "ticker",
@@ -205,7 +212,7 @@ final class AccountProjection {
             created,
             "timeSemantics",
             raw == null
-                ? intent.get("sent_at") != null
+                ? intent.sentAt() != null
                     ? "Local submission attempt time"
                     : "Local intent creation time; broker creation unconfirmed"
                 : "Broker order creation time",
@@ -231,7 +238,7 @@ final class AccountProjection {
             ambiguous
                 ? "Several broker orders match one intent"
                 : intent != null
-                    ? nullable(intent, "reason")
+                    ? intent.reason()
                     : raw == null ? null : String.join("; ", raw.limitations()));
     orders.put(id, row);
   }
@@ -244,11 +251,12 @@ final class AccountProjection {
           receipts.stream()
               .anyMatch(
                   r ->
-                      text(r, "id").equals(key)
-                          && text(r, "instrument_id").equals(text(fill, "instrumentId"))
-                          && text(r, "side").equals(text(fill, "side"))
-                          && number(r, "lots").compareTo(number(fill, "lots")) == 0
-                          && sameStoredTime(r.get("executed_at"), fill.get("executedAt")));
+                      Objects.toString(r.id(), "").equals(key)
+                          && Objects.toString(r.instrumentId(), "")
+                              .equals(text(fill, "instrumentId"))
+                          && Objects.toString(r.side(), "").equals(text(fill, "side"))
+                          && number(r.lots()).compareTo(number(fill, "lots")) == 0
+                          && sameStoredTime(r.executedAt(), fill.get("executedAt")));
       if (!known) return false;
     }
     return true;
@@ -290,22 +298,22 @@ final class AccountProjection {
   }
 
   private void loadSkipEvidence() {
-    for (var event :
-        db.queryForList(
-            "select id,instrument,detail from journal_entry where category='SOURCE_SKIPPED' order by id")) {
-      String detail = text(event, "detail");
+    for (var event : ledger.skippedExecutions()) {
+      String detail = Objects.toString(event.detail(), "");
       var candidates =
           sources.values().stream()
               .filter(
                   s ->
-                      text(s, "instrument_id").equals(text(event, "instrument"))
-                          && detail.startsWith(text(s, "id") + " "))
-              .map(s -> text(s, "id"))
+                      Objects.toString(s.instrumentId(), "")
+                              .equals(Objects.toString(event.instrument(), ""))
+                          && detail.startsWith(Objects.toString(s.id(), "") + " "))
+              .map(s -> Objects.toString(s.id(), ""))
               .toList();
       if (candidates.size() == 1) {
         String id = candidates.getFirst();
         skipEvidence.put(
-            id, new SkipEvidence(detail.substring(id.length() + 1), text(event, "id")));
+            id,
+            new SkipEvidence(detail.substring(id.length() + 1), Objects.toString(event.id(), "")));
       } else if (candidates.size() > 1) ambiguousSkips.addAll(candidates);
     }
   }
@@ -321,7 +329,7 @@ final class AccountProjection {
 
   private void operations() {
     for (var source : sources.values()) {
-      String sourceId = text(source, "id");
+      String sourceId = Objects.toString(source.id(), "");
       var related =
           orders.values().stream()
               .filter(o -> ((List<?>) o.get("sourceExecutionIds")).contains(sourceId))
@@ -335,17 +343,19 @@ final class AccountProjection {
               .map(o -> number(o, "executedLots"))
               .reduce(BigDecimal.ZERO, BigDecimal::add);
       var intentRows =
-          intents.values().stream().filter(i -> text(i, "execution_id").equals(sourceId)).toList();
+          intents.values().stream()
+              .filter(i -> Objects.toString(i.executionId(), "").equals(sourceId))
+              .toList();
       BigDecimal target =
           intentRows.stream()
-              .filter(i -> i.get("retry_of") == null)
-              .map(i -> number(i, "lots"))
+              .filter(i -> i.retryOf() == null)
+              .map(i -> number(i.lots()))
               .reduce(BigDecimal.ZERO, BigDecimal::add);
       BigDecimal skipped =
           intentRows.stream()
-              .map(i -> number(i, "skipped_lots"))
+              .map(i -> number(i.skippedLots()))
               .reduce(BigDecimal.ZERO, BigDecimal::add);
-      String instrument = text(source, "instrument_id");
+      String instrument = Objects.toString(source.instrumentId(), "");
       var security = securities.getOrDefault(instrument, Map.of());
       boolean complete = related.stream().allMatch(o -> Boolean.TRUE.equals(o.get("complete")));
       var row =
@@ -361,15 +371,15 @@ final class AccountProjection {
               "name",
               text(security, "name"),
               "side",
-              text(source, "side"),
+              Objects.toString(source.side(), ""),
               "time",
-              instant(source.get("executed_at")),
+              instant(source.executedAt()),
               "timeSemantics",
               "Source execution time",
               "sourceLots",
-              str(source.get("lots")),
+              str(source.lots()),
               "coefficient",
-              str(source.get("coefficient")),
+              str(source.coefficient()),
               "targetLots",
               str(target),
               "executedLots",
@@ -378,7 +388,7 @@ final class AccountProjection {
               str(skipped),
               "result",
               related.isEmpty()
-                  ? text(source, "disposition")
+                  ? Objects.toString(source.disposition(), "")
                   : related.stream().map(o -> text(o, "status")).distinct().count() == 1
                       ? text(related.getFirst(), "status")
                       : "MIXED",
@@ -457,7 +467,7 @@ final class AccountProjection {
             account, "OPERATION", text(row, "id"), row, instant(order.get("updatedAt")), true);
       }
     for (var d : store.documents(account, "BANK_FILL")) {
-      var execution = store.convert(d.data(), AccountRead.Execution.class);
+      var execution = codec.convert(d.data(), AccountRead.Execution.class);
       if (fills.values().stream().anyMatch(f -> sameExecution(f, execution))) continue;
       var view = fillView(nullSafeOrder(execution), execution);
       view.put("orderId", null);
@@ -552,17 +562,18 @@ final class AccountProjection {
     boolean scopeComplete = Boolean.TRUE.equals(executionScope.get("complete"));
     for (var d : rawSecurities.values()) {
       if (!d.current()) continue;
-      var security = store.convert(d.data(), AccountRead.Security.class);
+      var security = codec.convert(d.data(), AccountRead.Security.class);
       String instrument = security.instrumentId();
-      var state = states.getOrDefault(instrument, Map.of());
-      String reason = nullable(state, "reason");
+      var state =
+          states.getOrDefault(instrument, new InstrumentState(instrument, null, false, false));
+      String reason = state.reason();
       var position = positions.get(instrument);
       boolean composition =
           position != null
-              && Boolean.TRUE.equals(position.get("broker_inventory_qualified"))
+              && Boolean.TRUE.equals(position.brokerInventoryQualified())
               && security.totalLots() != null
-              && number(position, "copied_lots")
-                      .add(number(position, "manual_lots"))
+              && number(position.copiedLots())
+                      .add(number(position.manualLots()))
                       .compareTo(security.totalLots())
                   == 0;
       var candidates =
@@ -599,17 +610,7 @@ final class AccountProjection {
                       ? "History does not establish absence of executions"
                       : "Latest execution/order or history completeness unconfirmed");
       String journalId =
-          reason == null
-              ? null
-              : db
-                  .query(
-                      "select id from journal_entry where instrument=? and detail=? order by id desc limit 1",
-                      (rs, n) -> Long.toString(rs.getLong(1)),
-                      instrument,
-                      reason)
-                  .stream()
-                  .findFirst()
-                  .orElse(null);
+          reason == null ? null : ledger.latestJournalId(instrument, reason).orElse(null);
       var row =
           fields(
               "id",
@@ -621,17 +622,17 @@ final class AccountProjection {
               "name",
               security.name(),
               "state",
-              Boolean.TRUE.equals(state.get("paused"))
+              Boolean.TRUE.equals(state.paused())
                   ? "PAUSED"
-                  : Boolean.TRUE.equals(state.get("waiting")) ? "WAITING" : "READY",
+                  : Boolean.TRUE.equals(state.waiting()) ? "WAITING" : "READY",
               "reason",
               reason,
               "journalId",
               journalId,
               "copiedLots",
-              composition ? str(position.get("copied_lots")) : null,
+              composition ? str(position.copiedLots()) : null,
               "manualLots",
-              composition ? str(position.get("manual_lots")) : null,
+              composition ? str(position.manualLots()) : null,
               "brokerLots",
               str(security.totalLots()),
               "lastExecutionAt",
@@ -732,6 +733,10 @@ final class AccountProjection {
     return value == null ? null : value.toString();
   }
 
+  private static BigDecimal number(BigDecimal value) {
+    return value == null ? BigDecimal.ZERO : value;
+  }
+
   private static BigDecimal number(Map<String, Object> row, String key) {
     Object value = row.get(key);
     return value == null ? BigDecimal.ZERO : new BigDecimal(value.toString());
@@ -740,7 +745,6 @@ final class AccountProjection {
   private static Instant instant(Object value) {
     if (value == null) return null;
     if (value instanceof Instant i) return i;
-    if (value instanceof Timestamp t) return t.toInstant();
     if (value instanceof OffsetDateTime t) return t.toInstant();
     return Instant.parse(value.toString());
   }

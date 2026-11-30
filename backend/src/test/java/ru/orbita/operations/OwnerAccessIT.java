@@ -48,25 +48,200 @@ class OwnerAccessIT {
   @Autowired TransactionTemplate transactions;
   @Autowired org.springframework.jdbc.core.JdbcTemplate db;
 
+  @Autowired ru.orbita.web.OwnerCredentialRepository credentialRepository;
+
   @Test
-  void anonymousLoginLoadsKnownFrontendModulesWhileAccountDataAndUnknownAssetsStayProtected()
-      throws Exception {
-    for (String path :
-        new String[] {
-          "/",
-          "/app.js",
-          "/navigation.js",
-          "/collection.js",
-          "/account-ui.js",
-          "/assets.js",
-          "/orders.js",
-          "/operations.js",
-          "/app.css"
-        }) {
-      mvc.perform(get(path))
-          .andExpect(status().isOk())
-          .andExpect(header().string("Cache-Control", "no-store"));
+  void credentialReadsStayFreshInsideOneTransactionAndUseDatabaseTransactionTime() {
+    transactions.executeWithoutResult(
+        tx -> {
+          long before = credentialRepository.generation();
+          var transactionTime =
+              db.queryForObject("select current_timestamp", java.sql.Timestamp.class);
+          credentialRepository.replace("synthetic-first-hash");
+          assertThat(credentialRepository.generation()).isEqualTo(before + 1);
+          assertThat(credentialRepository.findConfigured())
+              .containsExactly(
+                  new ru.orbita.web.OwnerCredentialRepository.Credential(
+                      "synthetic-first-hash", before + 1));
+          credentialRepository.lock();
+          assertThat(credentialRepository.generation()).isEqualTo(before + 2);
+          assertThat(credentialRepository.findConfigured()).isEmpty();
+          assertThat(
+                  db.queryForObject(
+                      "select changed_at from owner_credential where singleton",
+                      java.sql.Timestamp.class))
+              .isEqualTo(transactionTime);
+          tx.setRollbackOnly();
+        });
+  }
+
+  @Test
+  void concurrentCredentialChangesIncrementWithoutLosingARevocation() throws Exception {
+    long before = credentials.generation();
+    var ready = new java.util.concurrent.CountDownLatch(2);
+    var start = new java.util.concurrent.CountDownLatch(1);
+    try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+      for (int i = 0; i < 2; i++)
+        futures.add(
+            executor.submit(
+                () -> {
+                  ready.countDown();
+                  if (!start.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    throw new AssertionError("Start timeout");
+                  credentials.lock();
+                  return null;
+                }));
+      try {
+        assertThat(ready.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      } finally {
+        start.countDown();
+      }
+      for (var future : futures) future.get(10, java.util.concurrent.TimeUnit.SECONDS);
     }
+    assertThat(credentials.generation()).isEqualTo(before + 2);
+  }
+
+  @Test
+  void dedicatedRevocationListenerReconnectsAndReleasesItsConnection() throws Exception {
+    var datasource =
+        new org.springframework.jdbc.datasource.DriverManagerDataSource(
+            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    String application = "revocation-test-" + java.util.UUID.randomUUID();
+    var properties = new java.util.Properties();
+    properties.setProperty("ApplicationName", application);
+    datasource.setConnectionProperties(properties);
+    var source = new ru.orbita.web.persistence.PostgresAccessRevocationEvents(datasource);
+    var generations = new java.util.concurrent.LinkedBlockingQueue<Long>();
+    var disconnected = new java.util.concurrent.CountDownLatch(1);
+    source.start(
+        new ru.orbita.web.AccessRevocationEvents.Observer() {
+          public void revoked(long generation) {
+            generations.add(generation);
+          }
+
+          public void heartbeat() {}
+
+          public void disconnected() {
+            disconnected.countDown();
+          }
+        });
+    try {
+      assertThat(source.awaitReady(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      credentials.lock();
+      assertThat(generations.poll(5, java.util.concurrent.TimeUnit.SECONDS))
+          .isEqualTo(credentials.generation());
+      int pid =
+          db.queryForObject(
+              "select pid from pg_stat_activity where application_name=?",
+              Integer.class,
+              application);
+      assertThat(db.queryForObject("select pg_terminate_backend(?)", Boolean.class, pid)).isTrue();
+      assertThat(disconnected.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+      org.awaitility.Awaitility.await()
+          .atMost(java.time.Duration.ofSeconds(8))
+          .untilAsserted(
+              () -> {
+                // A NOTIFY sent before the new LISTEN has registered is intentionally not replayed.
+                credentials.lock();
+                assertThat(generations.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS))
+                    .isNotNull();
+              });
+    } finally {
+      source.close();
+    }
+    org.awaitility.Awaitility.await()
+        .atMost(java.time.Duration.ofSeconds(5))
+        .untilAsserted(
+            () ->
+                assertThat(
+                        db.queryForObject(
+                            "select count(*) from pg_stat_activity where application_name=?",
+                            Integer.class,
+                            application))
+                    .isZero());
+  }
+
+  @Test
+  void notificationIsNotVisibleUntilOuterTransactionCommits() throws Exception {
+    try (var listener =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var statement = listener.createStatement()) {
+      statement.execute("LISTEN orbita_access_changed");
+      var postgres = listener.unwrap(org.postgresql.PGConnection.class);
+      long before = credentials.generation();
+      transactions.executeWithoutResult(
+          tx -> {
+            credentials.lock();
+            try {
+              assertThat(postgres.getNotifications(100)).isNullOrEmpty();
+            } catch (java.sql.SQLException failure) {
+              throw new AssertionError(failure);
+            }
+          });
+      var events = postgres.getNotifications(2000);
+      assertThat(events).hasSize(1);
+      assertThat(events[0].getParameter()).isEqualTo(Long.toString(before + 1));
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void credentialChangeAndRevocationShareCommitAndRollback(boolean lock) throws Exception {
+    credentials.replace("synthetic-original-password".toCharArray());
+    long generation = credentials.generation();
+    String hash = credentials.loadUserByUsername("owner").getPassword();
+    var login =
+        mvc.perform(formLogin("/api/login").user("owner").password("synthetic-original-password"))
+            .andExpect(status().isNoContent())
+            .andReturn();
+    var session = (MockHttpSession) login.getRequest().getSession(false);
+    try (var listener =
+            java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        var statement = listener.createStatement()) {
+      statement.execute("LISTEN orbita_access_changed");
+      var notifications = listener.unwrap(org.postgresql.PGConnection.class);
+      Runnable change =
+          () -> {
+            if (lock) credentials.lock();
+            else credentials.replace("synthetic-replacement-password".toCharArray());
+          };
+      transactions.executeWithoutResult(
+          tx -> {
+            change.run();
+            assertThat(credentials.generation()).isEqualTo(generation + 1);
+            tx.setRollbackOnly();
+          });
+      assertThat(credentials.generation()).isEqualTo(generation);
+      assertThat(credentials.loadUserByUsername("owner").getPassword()).isEqualTo(hash);
+      assertThat(notifications.getNotifications(200)).isNullOrEmpty();
+      mvc.perform(get("/api/status").session(session)).andExpect(status().isOk());
+
+      change.run();
+      assertThat(credentials.generation()).isEqualTo(generation + 1);
+      var events = notifications.getNotifications(2000);
+      assertThat(events).hasSize(1);
+      assertThat(events[0].getParameter()).isEqualTo(Long.toString(generation + 1));
+      mvc.perform(get("/api/status").session(session)).andExpect(status().isUnauthorized());
+      mvc.perform(formLogin("/api/login").user("owner").password("synthetic-original-password"))
+          .andExpect(status().isUnauthorized());
+      if (!lock)
+        mvc.perform(
+                formLogin("/api/login").user("owner").password("synthetic-replacement-password"))
+            .andExpect(status().isNoContent());
+    }
+  }
+
+  @Test
+  void anonymousAccountDataAndUnknownAssetsStayProtectedWithoutFrontendResources()
+      throws Exception {
+    assertThat(getClass().getResource("/static/index.html")).isNull();
+    assertThat(getClass().getResource("/static/app.js")).isNull();
+    mvc.perform(get("/api/csrf"))
+        .andExpect(status().isOk())
+        .andExpect(header().string("Cache-Control", "no-store"));
     mvc.perform(get("/unknown-module.js")).andExpect(status().isUnauthorized());
     mvc.perform(get("/api/account/assets")).andExpect(status().isUnauthorized());
     mvc.perform(get("/api/account/orders")).andExpect(status().isUnauthorized());

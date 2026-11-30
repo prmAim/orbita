@@ -37,6 +37,7 @@ class ForeignPermitIT {
   @Autowired JdbcTemplate db;
   @Autowired Rates rates;
   @Autowired CommitRecoveryIT.CommitFault fault;
+  @Autowired org.springframework.transaction.support.TransactionTemplate transactions;
 
   @BeforeEach
   void reset() {
@@ -74,6 +75,30 @@ class ForeignPermitIT {
                 assertThat(e.detail())
                     .contains("numerator=2210", "denominator=1", "fixture-PRE_SEND"));
     trading.reconcileOnly();
+    db.update("update control_state set live_accepted=false,first_acceptance=true where id=1");
+    var journalBefore = db.queryForList("select * from journal_entry order by id");
+    transactions.executeWithoutResult(
+        tx -> {
+          acceptance.verifyLive();
+          assertThat(
+                  copies.journal(0, 200).stream()
+                      .filter(e -> e.category().equals("LIVE_COST_VERIFIED")))
+              .hasSize(1);
+          assertThat(
+                  db.queryForObject(
+                      "select live_accepted from control_state where id=1", Boolean.class))
+              .isTrue();
+          tx.setRollbackOnly();
+        });
+    assertThat(
+            db.queryForObject("select live_accepted from control_state where id=1", Boolean.class))
+        .isFalse();
+    assertThat(
+            db.queryForObject(
+                "select first_acceptance from control_state where id=1", Boolean.class))
+        .isTrue();
+    assertThat(db.queryForList("select * from journal_entry order by id")).isEqualTo(journalBefore);
+    acceptance.verifyLive();
     acceptance.verifyLive();
     assertThat(
             copies.journal(0, 200).stream().filter(e -> e.category().equals("LIVE_COST_VERIFIED")))

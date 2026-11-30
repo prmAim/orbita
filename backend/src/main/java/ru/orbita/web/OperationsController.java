@@ -9,7 +9,10 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import ru.orbita.notifications.NotificationService;
+import ru.orbita.notifications.api.dto.NotificationAttemptResponse;
+import ru.orbita.notifications.api.dto.NotificationResponse;
 import ru.orbita.operations.BackupService;
+import ru.orbita.web.dto.CsrfResponse;
 
 @RestController
 final class OperationsController {
@@ -27,22 +30,22 @@ final class OperationsController {
   }
 
   @GetMapping("/api/csrf")
-  CsrfToken csrf(CsrfToken token) {
-    return token;
+  CsrfResponse csrf(CsrfToken token) {
+    return CsrfResponse.from(token);
   }
 
   @GetMapping("/api/notifications")
-  List<NotificationService.View> notifications(@RequestParam(defaultValue = "100") int limit) {
-    return notifications.list(limit);
+  List<NotificationResponse> notifications(@RequestParam(defaultValue = "100") int limit) {
+    return notifications.list(limit).stream().map(NotificationResponse::from).toList();
   }
 
   @GetMapping("/api/notifications/{id}/attempts")
-  List<NotificationService.Attempt> attempts(@PathVariable UUID id) {
-    return notifications.attempts(id);
+  List<NotificationAttemptResponse> attempts(@PathVariable UUID id) {
+    return notifications.attempts(id).stream().map(NotificationAttemptResponse::from).toList();
   }
 
   @PostMapping("/api/notifications/{id}/retry")
-  NotificationService.View retry(@PathVariable UUID id) {
-    return notifications.retryNow(id);
+  NotificationResponse retry(@PathVariable UUID id) {
+    return NotificationResponse.from(notifications.retryNow(id));
   }
 }

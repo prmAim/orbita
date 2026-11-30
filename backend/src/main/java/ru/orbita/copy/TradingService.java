@@ -1,7 +1,8 @@
 package ru.orbita.copy;
 
+import static ru.orbita.copy.BuyResourceRules.*;
+
 import jakarta.annotation.PreDestroy;
-import jakarta.persistence.*;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.*;
@@ -14,6 +15,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import ru.orbita.broker.BrokerGateway;
 import ru.orbita.broker.BrokerGateway.*;
 import ru.orbita.control.*;
+import ru.orbita.copy.TradingRepository.QueuePosition;
 import ru.orbita.journal.JournalEntry;
 import ru.orbita.notifications.NotificationPublisher;
 import ru.orbita.notifications.NotificationService;
@@ -32,7 +34,7 @@ public class TradingService implements UnsentIntentStop {
   private static final long READINESS_PASS_BUDGET_NANOS = Duration.ofSeconds(12).toNanos();
   private static final Set<String> LIVE =
       Set.of("SEND_STARTED", "ACTIVE", "UNKNOWN", "CANCEL_STARTED");
-  private final EntityManager em;
+  private final TradingRepository repository;
   private final TransactionTemplate tx;
   private final ControlService control;
   private final ObjectProvider<BrokerGateway> gateways;
@@ -62,7 +64,7 @@ public class TradingService implements UnsentIntentStop {
   private QueuePosition readinessCursor;
 
   public TradingService(
-      EntityManager em,
+      TradingRepository repository,
       TransactionTemplate tx,
       ControlService control,
       ObjectProvider<BrokerGateway> gateways,
@@ -73,7 +75,7 @@ public class TradingService implements UnsentIntentStop {
       NotificationService notificationService,
       ru.orbita.valuation.RubValuation rubValuation,
       OrderEvidenceJournal orderJournal) {
-    this.em = em;
+    this.repository = repository;
     this.tx = tx;
     this.control = control;
     this.gateways = gateways;
@@ -101,11 +103,7 @@ public class TradingService implements UnsentIntentStop {
       propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
   public void discardUnsent(String reason) {
     control.gate();
-    var waiting =
-        em.createQuery(
-                "from CopyIntent where status in ('WAITING','HALTED') order by prioritySequence,id",
-                CopyIntent.class)
-            .getResultList();
+    var waiting = repository.unsentIntents();
     for (var intent : waiting) skipInside(intent, reason);
   }
 
@@ -115,22 +113,9 @@ public class TradingService implements UnsentIntentStop {
     if (gateway == null) return;
     // Failure to read or commit any transaction escapes the worker: no further sends or cancels in
     // this tick.
-    List<UUID> live =
-        tx.execute(
-            _ ->
-                em.createQuery(
-                        "select i.id from CopyIntent i where i.status in :states or (i.acceptanceAttempt=true and i.status='FINAL' and i.acceptanceOrderReconciled=false and i.requestedLots>0) or (i.status='FINAL' and exists (select r.id from JournalEntry r where r.category='ORDER_EVIDENCE_RECHECK' and r.detail=str(i.id) and not exists (select c.id from JournalEntry c where c.category='ORDER_EVIDENCE_RECHECKED' and c.detail=r.detail and c.id>r.id))) order by i.createdAt,i.id",
-                        UUID.class)
-                    .setParameter("states", LIVE)
-                    .getResultList());
+    List<UUID> live = tx.execute(_ -> repository.reconciliationIds(LIVE));
     for (UUID id : live) reconcile(gateway, id);
-    var fees =
-        tx.execute(
-            _ ->
-                em.createQuery(
-                        "from CopyIntent where status in ('FINAL','HALTED','RETRIED') and actualCommission is null and (commissionReserve>0 or (acceptanceAttempt=true and acceptanceReconciled=false)) order by prioritySequence,id",
-                        CopyIntent.class)
-                    .getResultList());
+    var fees = tx.execute(_ -> repository.pendingCommissions());
     for (var i : fees) {
       CommissionEvidence evidence;
       try {
@@ -146,14 +131,8 @@ public class TradingService implements UnsentIntentStop {
         reconcileCommission(i.id, evidence.amount(), true);
     }
     if ("STOPPING".equals(control.status().mode())
-        && tx.execute(
-                _ ->
-                    em.createQuery(
-                            "select count(i) from CopyIntent i where i.status in :states",
-                            Long.class)
-                        .setParameter("states", LIVE)
-                        .getSingleResult())
-            == 0) control.stoppedAfterReconciliation();
+        && tx.execute(_ -> repository.countIntents(LIVE)) == 0)
+      control.stoppedAfterReconciliation();
   }
 
   public synchronized void dispatchReady() {
@@ -454,12 +433,7 @@ public class TradingService implements UnsentIntentStop {
   private QueuePosition waitingHighWater() {
     return tx.execute(
         _ -> {
-          List<CopyIntent> latest =
-              em.createQuery(
-                      "from CopyIntent i where i.status in ('WAITING','HALTED') order by i.prioritySequence desc,i.id desc",
-                      CopyIntent.class)
-                  .setMaxResults(1)
-                  .getResultList();
+          List<CopyIntent> latest = repository.waitingHighWater();
           if (latest.isEmpty()) return null;
           CopyIntent last = latest.getFirst();
           return new QueuePosition(last.prioritySequence, last.id);
@@ -469,29 +443,9 @@ public class TradingService implements UnsentIntentStop {
   private List<CopyIntent> waitingPage(QueuePosition after, QueuePosition highWater) {
     return tx.execute(
         _ -> {
-          String query =
-              "from CopyIntent i where i.status in ('WAITING','HALTED') "
-                  + "and (i.prioritySequence < :highPriority or "
-                  + "(i.prioritySequence = :highPriority and i.id <= :highId)) ";
-          if (after != null)
-            query +=
-                "and (i.prioritySequence > :afterPriority or "
-                    + "(i.prioritySequence = :afterPriority and i.id > :afterId)) ";
-          query += "order by i.prioritySequence,i.id";
-          var selection =
-              em.createQuery(query, CopyIntent.class)
-                  .setParameter("highPriority", highWater.prioritySequence())
-                  .setParameter("highId", highWater.id());
-          if (after != null) {
-            selection
-                .setParameter("afterPriority", after.prioritySequence())
-                .setParameter("afterId", after.id());
-          }
-          return selection.setMaxResults(READY_INTENT_BATCH_SIZE).getResultList();
+          return repository.waitingPage(after, highWater, READY_INTENT_BATCH_SIZE);
         });
   }
-
-  private record QueuePosition(long prioritySequence, UUID id) {}
 
   private OrderRequest request(CopyIntent i) {
     return new OrderRequest(
@@ -509,20 +463,9 @@ public class TradingService implements UnsentIntentStop {
       long lots, ResourceEvidence quote, ReservationSnapshot reservations, boolean complete) {}
 
   private ReservationSnapshot reservationSnapshot(String currency, ResourceEvidence resources) {
-    BigDecimal reserved = BigDecimal.ZERO;
-    for (var reservation :
-        em.createQuery(
-                "from CopyIntent i where upper(i.currency)=:currency and i.reservedMoney>0",
-                CopyIntent.class)
-            .setParameter("currency", currency.toUpperCase(Locale.ROOT))
-            .getResultList()) {
-      BigDecimal reflected =
-          resources.bankReflectedReservations().getOrDefault(reservation.id, BigDecimal.ZERO);
-      if (reflected.signum() < 0 || reflected.compareTo(reservation.reservedMoney) > 0)
-        throw new IllegalArgumentException("Unqualified bank reservation coverage");
-      reserved = reserved.add(reservation.reservedMoney.subtract(reflected));
-    }
-    return new ReservationSnapshot(reserved);
+    return new ReservationSnapshot(
+        BuyResourceRules.unreflectedReservations(
+            repository.moneyReservations(currency.toUpperCase(Locale.ROOT)), resources));
   }
 
   private boolean resourceEvidenceValid(
@@ -530,79 +473,12 @@ public class TradingService implements UnsentIntentStop {
       Instrument expected,
       String currency,
       long inspectionStartedNanos) {
-    if (evidence == null
-        || !evidence.qualified()
-        || !properties.mirrorAccount().equals(evidence.accountId())
-        || !expected.equals(evidence.instrument())
-        || currency == null
-        || expected.currency() == null
-        || !expected.currency().equalsIgnoreCase(currency)
-        || evidence.ownMoney() == null
-        || evidence.ownMoney().signum() < 0
-        || evidence.buyMaxLots() < 0
-        || evidence.sellMaxLots() < 0
-        || evidence.preliminaryCommission() == null
-        || evidence.preliminaryCommission().signum() < 0
-        || evidence.additionalCommissionReserve() == null
-        || evidence.additionalCommissionReserve().signum() < 0
-        || evidence.requestStarted() == null
-        || evidence.receivedAt() == null) return false;
+    if (!BuyResourceRules.qualified(evidence, expected, currency, properties.mirrorAccount()))
+      return false;
     Instant now = clock.instant();
-    if (now.isBefore(evidence.requestStarted())
-        || now.isAfter(evidence.requestStarted().plusSeconds(5))
-        || evidence.receivedAt().isBefore(evidence.requestStarted())
-        || evidence.receivedAt().isAfter(now)) return false;
+    if (!BuyResourceRules.fresh(evidence, now)) return false;
     long elapsed = System.nanoTime() - inspectionStartedNanos;
     return elapsed >= 0 && elapsed <= Duration.ofSeconds(5).toNanos();
-  }
-
-  private boolean sameAmounts(Map<UUID, BigDecimal> first, Map<UUID, BigDecimal> second) {
-    if (!first.keySet().equals(second.keySet())) return false;
-    for (UUID id : first.keySet()) if (first.get(id).compareTo(second.get(id)) != 0) return false;
-    return true;
-  }
-
-  private boolean sameBuySnapshot(ResourceEvidence full, ResourceEvidence candidate) {
-    return Objects.equals(full.accountId(), candidate.accountId())
-        && Objects.equals(full.instrument(), candidate.instrument())
-        && full.buyMaxLots() == candidate.buyMaxLots()
-        && full.sellMaxLots() == candidate.sellMaxLots()
-        && full.ownMoney().compareTo(candidate.ownMoney()) == 0
-        && full.additionalCommissionReserve().compareTo(candidate.additionalCommissionReserve())
-            == 0
-        && sameAmounts(full.bankReflectedReservations(), candidate.bankReflectedReservations());
-  }
-
-  private boolean buyAffordable(
-      long lots,
-      Instrument instrument,
-      BigDecimal limit,
-      ResourceEvidence quote,
-      BigDecimal reserved) {
-    if (lots == 0) return true;
-    BigDecimal principal =
-        limit.multiply(BigDecimal.valueOf(instrument.lotSize())).multiply(BigDecimal.valueOf(lots));
-    BigDecimal fees = quote.preliminaryCommission().add(quote.additionalCommissionReserve());
-    return principal.add(fees).compareTo(quote.ownMoney().subtract(reserved)) <= 0;
-  }
-
-  private BigDecimal buyTotalCost(
-      long lots, Instrument instrument, BigDecimal limit, ResourceEvidence quote) {
-    return limit
-        .multiply(BigDecimal.valueOf(instrument.lotSize()))
-        .multiply(BigDecimal.valueOf(lots))
-        .add(quote.preliminaryCommission())
-        .add(quote.additionalCommissionReserve());
-  }
-
-  private boolean recordNondecreasingBuyCost(
-      Map<Long, BigDecimal> observed, long lots, BigDecimal totalCost) {
-    for (var entry : observed.entrySet()) {
-      if ((entry.getKey() < lots && entry.getValue().compareTo(totalCost) > 0)
-          || (entry.getKey() > lots && entry.getValue().compareTo(totalCost) < 0)) return false;
-    }
-    observed.put(lots, totalCost);
-    return true;
   }
 
   private boolean withinBuyInspectionBudget(long inspectionStartedNanos) {
@@ -762,7 +638,7 @@ public class TradingService implements UnsentIntentStop {
       boolean preflightDone,
       AtomicReference<RuntimeException> passFailure) {
     checkReadinessFailure(passFailure);
-    CopyIntent detached = tx.execute(_ -> em.find(CopyIntent.class, id));
+    CopyIntent detached = tx.execute(_ -> repository.intent(id));
     if (detached != null && "HALTED".equals(detached.status)) {
       retryHalted(gateway, detached);
       return;
@@ -836,7 +712,7 @@ public class TradingService implements UnsentIntentStop {
       tx.executeWithoutResult(
           _ -> {
             control.gate();
-            var i = em.find(CopyIntent.class, id);
+            var i = repository.intent(id);
             if ("WAITING".equals(i.status))
               i.reason =
                   TradeNotificationText.preserveSkipReasons(i.reason, fullResources.detail());
@@ -884,7 +760,7 @@ public class TradingService implements UnsentIntentStop {
             _ -> {
               var currentGate = control.gate();
               checkReadinessFailure(passFailure);
-              CopyIntent i = em.find(CopyIntent.class, id, LockModeType.PESSIMISTIC_WRITE);
+              CopyIntent i = repository.lockIntent(id);
               if (!"WAITING".equals(i.status)
                   || !Objects.equals(i.side, detached.side)
                   || !Objects.equals(i.instrumentId, detached.instrumentId)
@@ -908,28 +784,17 @@ public class TradingService implements UnsentIntentStop {
               long inspectionElapsed = System.nanoTime() - inspectionStartedNanos;
               if (inspectionElapsed < 0 || inspectionElapsed > Duration.ofSeconds(5).toNanos())
                 return null;
-              if (em.createQuery(
-                          "select count(e) from SourceExecutionEntity e where e.instrumentId=:instrument and e.requiresRecovery=true",
-                          Long.class)
-                      .setParameter("instrument", i.instrumentId)
-                      .getSingleResult()
-                  > 0) return null;
+              if (repository.executionsRequiringRecovery(i.instrumentId) > 0) return null;
               if (!properties.mirrorAccount().equals(resources.accountId())
                   || !i.instrumentId.equals(resources.instrument().id())) return null;
-              var state = em.find(InstrumentState.class, i.instrumentId);
+              var state = repository.instrument(i.instrumentId);
               if (state != null
                   && (control.instruments().stream()
                       .anyMatch(
                           s ->
                               s.instrumentId().equals(i.instrumentId)
                                   && (s.paused() || s.waiting())))) return null;
-              List<CopyIntent> others =
-                  em.createQuery(
-                          "from CopyIntent where instrumentId=:instrument and status in :states",
-                          CopyIntent.class)
-                      .setParameter("instrument", i.instrumentId)
-                      .setParameter("states", LIVE)
-                      .getResultList();
+              List<CopyIntent> others = repository.instrumentIntents(i.instrumentId, LIVE);
               if (others.stream()
                   .anyMatch(o -> !o.side.equals(i.side) || !"ACTIVE".equals(o.status))) return null;
               i.limitPrice =
@@ -949,12 +814,7 @@ public class TradingService implements UnsentIntentStop {
                 allowed = Math.min(resources.buyMaxLots(), buySelection.lots());
               } else {
                 MirrorPosition position = position(i.instrumentId);
-                long reservedLots =
-                    em.createQuery(
-                            "select coalesce(sum(i.reservedLots),0) from CopyIntent i where i.instrumentId=:instrument",
-                            Long.class)
-                        .setParameter("instrument", i.instrumentId)
-                        .getSingleResult();
+                long reservedLots = repository.reservedLots(i.instrumentId);
                 allowed =
                     Math.min(
                         currentRequested,
@@ -1009,7 +869,7 @@ public class TradingService implements UnsentIntentStop {
                     TradeNotificationText.preserveSkipReasons(
                         i.reason,
                         "Теневой расчёт: отсутствует подходящий допуск или активация автоотправки");
-                em.persist(
+                repository.appendJournal(
                     new JournalEntry(
                         clock.instant(), "SHADOW_DECISION", i.instrumentId, i.view().toString()));
                 return null;
@@ -1045,7 +905,7 @@ public class TradingService implements UnsentIntentStop {
               i.buyPrincipalPerLot = "BUY".equals(i.side) ? principalPerLot : null;
               i.reservedLots = "SELL".equals(i.side) ? allowed : 0;
               i.status = "SEND_STARTED";
-              em.persist(
+              repository.appendJournal(
                   new JournalEntry(
                       clock.instant(),
                       "SEND_STARTED",
@@ -1114,7 +974,7 @@ public class TradingService implements UnsentIntentStop {
     tx.executeWithoutResult(
         _ -> {
           var gate = control.gate();
-          var i = em.find(CopyIntent.class, id, LockModeType.PESSIMISTIC_WRITE);
+          var i = repository.lockIntent(id);
           if (!"SEND_STARTED".equals(i.status) || i.sentAt != null || i.brokerOrderId != null)
             throw new IllegalStateException("Known-unsent barrier no longer matches");
           i.reservedMoney = BigDecimal.ZERO;
@@ -1134,7 +994,7 @@ public class TradingService implements UnsentIntentStop {
               TradeNotificationText.preserveSkipReasons(
                   i.reason,
                   "Внешней отправки не было; требуется свежая проверка ресурсов и возраста");
-          em.persist(
+          repository.appendJournal(
               new JournalEntry(
                   clock.instant(), "KNOWN_NOT_SENT", i.instrumentId, i.id + " " + i.reason));
           if (currentAge.expired) skipInside(i, currentAge.reason);
@@ -1144,7 +1004,7 @@ public class TradingService implements UnsentIntentStop {
   }
 
   private void reconcile(BrokerGateway gateway, UUID id) {
-    CopyIntent i = tx.execute(_ -> em.find(CopyIntent.class, id));
+    CopyIntent i = tx.execute(_ -> repository.intent(id));
     if (i == null) return;
     OrderRequest req = request(i);
     OrderEvidence evidence;
@@ -1163,7 +1023,7 @@ public class TradingService implements UnsentIntentStop {
         tx.execute(
             _ -> {
               var gate = control.gate();
-              CopyIntent current = em.find(CopyIntent.class, id, LockModeType.PESSIMISTIC_WRITE);
+              CopyIntent current = repository.lockIntent(id);
               if (!control.tradingReady()) return false;
               if (current.cancellationPending) return false;
               if ("RESTORED".equals(gate.mode())) return false;
@@ -1172,13 +1032,7 @@ public class TradingService implements UnsentIntentStop {
                       .filter(s -> s.instrumentId().equals(current.instrumentId))
                       .findFirst();
               boolean opposite =
-                  em.createQuery(
-                              "select count(i) from CopyIntent i where i.instrumentId=:instrument and i.side<>:side and i.status='WAITING'",
-                              Long.class)
-                          .setParameter("instrument", current.instrumentId)
-                          .setParameter("side", current.side)
-                          .getSingleResult()
-                      > 0;
+                  repository.waitingOppositeIntents(current.instrumentId, current.side) > 0;
               boolean elapsed =
                   current.deadlineReliable
                       && current.deadline != null
@@ -1191,7 +1045,7 @@ public class TradingService implements UnsentIntentStop {
                   || elapsed) {
                 current.status = "CANCEL_STARTED";
                 current.cancellationPending = true;
-                em.persist(
+                repository.appendJournal(
                     new JournalEntry(
                         clock.instant(),
                         "CANCEL_STARTED",
@@ -1206,11 +1060,11 @@ public class TradingService implements UnsentIntentStop {
         tx.executeWithoutResult(
             _ -> {
               control.gate();
-              var current = em.find(CopyIntent.class, id, LockModeType.PESSIMISTIC_WRITE);
+              var current = repository.lockIntent(id);
               if (!"CANCEL_STARTED".equals(current.status) || !current.cancellationPending) return;
               current.cancellationPending = false;
               current.status = "ACTIVE";
-              em.persist(
+              repository.appendJournal(
                   new JournalEntry(
                       clock.instant(),
                       "CANCEL_KNOWN_NOT_SENT",
@@ -1247,12 +1101,7 @@ public class TradingService implements UnsentIntentStop {
   }
 
   public void mirrorStreamGap() {
-    var uncertain =
-        tx.execute(
-            _ ->
-                em.createQuery("from CopyIntent where status in :states", CopyIntent.class)
-                    .setParameter("states", LIVE)
-                    .getResultList());
+    var uncertain = tx.execute(_ -> repository.intents(LIVE));
     for (var intent : uncertain) apply(unknown(request(intent)), false);
   }
 
@@ -1280,8 +1129,7 @@ public class TradingService implements UnsentIntentStop {
           orderJournal.markApplied(pending.sequence(), evidence.instrumentId());
           if (evidence.requestId() == null
               || !properties.mirrorAccount().equals(evidence.accountId())) return;
-          CopyIntent i =
-              em.find(CopyIntent.class, evidence.requestId(), LockModeType.PESSIMISTIC_WRITE);
+          CopyIntent i = repository.lockIntent(evidence.requestId());
           if (i == null) return;
           refineBuyResourceReason(i, evidence, qualifiedLotSize);
           if (!i.instrumentId.equals(evidence.instrumentId())
@@ -1303,12 +1151,7 @@ public class TradingService implements UnsentIntentStop {
           boolean wasFinal = "FINAL".equals(i.status);
           if (!evidence.known()) {
             if (wasFinal) return;
-            i.acceptanceOrderReconciled = false;
-            i.acceptanceReconciled = false;
-            i.status = "UNKNOWN";
-            i.reason =
-                TradeNotificationText.preserveSkipReasons(
-                    i.reason, "Неопределённый результат заявки; резерв сохранён");
+            OrderExecutionRules.markUnknown(i);
             if (i.unknownNotification == null)
               i.unknownNotification =
                   notifications.publish(
@@ -1352,9 +1195,7 @@ public class TradingService implements UnsentIntentStop {
           Set<String> incomingTradeIds = new HashSet<>();
           for (Fill fill : evidence.fills()) {
             var previous =
-                fill.tradeId() == null
-                    ? null
-                    : em.find(BrokerFillEntity.class, i.id + ":" + fill.tradeId());
+                fill.tradeId() == null ? null : repository.fill(i.id + ":" + fill.tradeId());
             if (recordedFillsOnly
                 && (previous == null
                     || !previous.executedAt.equals(
@@ -1362,20 +1203,7 @@ public class TradingService implements UnsentIntentStop {
               contradiction(i, "Unconfirmed trade on migrated final BUY");
               return;
             }
-            if (fill.tradeId() == null
-                || fill.tradeId().isBlank()
-                || !incomingTradeIds.add(fill.tradeId())
-                || fill.lots() == null
-                || fill.lots().signum() <= 0
-                || fill.price() == null
-                || fill.price().signum() <= 0
-                || fill.currency() == null
-                || fill.currency().isBlank()
-                || fill.executedAt() == null
-                || previous != null
-                    && (previous.lots.compareTo(fill.lots()) != 0
-                        || previous.price.compareTo(fill.price()) != 0
-                        || !previous.currency.equalsIgnoreCase(fill.currency()))) {
+            if (!OrderExecutionRules.validFill(fill, previous, incomingTradeIds)) {
               contradiction(i, "Conflicting or duplicate trade identity/quantity");
               return;
             }
@@ -1389,13 +1217,8 @@ public class TradingService implements UnsentIntentStop {
           }
           i.executedLots = evidence.lotsExecuted();
           if (wasFinal && delta > 0) {
-            i.skippedLots = i.lots - i.executedLots;
-            i.acceptanceOrderReconciled = false;
-            i.acceptanceReconciled = false;
-            // The former final fee cannot qualify an acceptance attempt whose execution changed.
-            // The existing independent-fee pass will read it again before R125 can be cleared.
-            if (i.acceptanceAttempt) i.actualCommission = null;
-            em.persist(
+            OrderExecutionRules.reopenAcceptanceEvidence(i);
+            repository.appendJournal(
                 new JournalEntry(
                     clock.instant(), "ORDER_EVIDENCE_RECHECK", i.instrumentId, i.id.toString()));
           }
@@ -1403,8 +1226,8 @@ public class TradingService implements UnsentIntentStop {
             i.brokerOrderId = evidence.brokerOrderId();
           for (Fill fill : evidence.fills()) {
             String key = i.id + ":" + fill.tradeId();
-            if (em.find(BrokerFillEntity.class, key) == null) {
-              var row = new BrokerFillEntity();
+            if (repository.fill(key) == null) {
+              var row = new BrokerFill();
               row.id = key;
               row.intentId = i.id;
               row.tradeId = fill.tradeId();
@@ -1412,7 +1235,7 @@ public class TradingService implements UnsentIntentStop {
               row.price = fill.price();
               row.currency = fill.currency();
               row.executedAt = fill.executedAt();
-              em.persist(row);
+              repository.addBrokerFill(row);
             }
           }
           boolean terminal =
@@ -1422,7 +1245,7 @@ public class TradingService implements UnsentIntentStop {
           if (terminal) {
             if (i.acceptanceAttempt && !postResponse && !stream) i.acceptanceOrderReconciled = true;
             if (stream && !(wasFinal && delta > 0))
-              em.persist(
+              repository.appendJournal(
                   new JournalEntry(
                       clock.instant(), "ORDER_EVIDENCE_RECHECK", i.instrumentId, i.id.toString()));
             i.cancellationPending = false;
@@ -1431,14 +1254,8 @@ public class TradingService implements UnsentIntentStop {
                 && i.executedLots == 0
                 && !i.acceptanceAttempt
                 && i.firstBestOpposite != null) {
-              i.status = "HALTED";
-              i.reservedLots = 0;
-              i.reservedMoney = i.commissionReserve;
-              i.reason =
-                  TradeNotificationText.preserveSkipReasons(
-                      i.reason,
-                      "Подтверждённый отказ из-за остановки торгов; ожидание прежней лучшей встречной цены");
-              em.persist(
+              OrderExecutionRules.halt(i);
+              repository.appendJournal(
                   new JournalEntry(
                       clock.instant(),
                       "ORDER_HALTED",
@@ -1446,11 +1263,7 @@ public class TradingService implements UnsentIntentStop {
                       i.id + " best=" + i.firstBestOpposite));
               return;
             }
-            i.skippedLots = i.lots - i.executedLots;
-            i.status = "FINAL";
-            i.reservedLots = 0;
-            // Fee reserve is released only after independent final commission reconciliation.
-            i.reservedMoney = i.commissionReserve;
+            OrderExecutionRules.finish(i);
             allocateRecovery(i);
             if (i.skippedLots > 0 && !wasFinal) {
               long skippedBeforeSend = Math.max(0, i.lots - i.requestedLots);
@@ -1485,10 +1298,7 @@ public class TradingService implements UnsentIntentStop {
               if (delta > 0) allocateRecovery(i);
               return;
             }
-            i.acceptanceOrderReconciled = false;
-            i.acceptanceReconciled = false;
-            i.status = i.cancellationPending ? "CANCEL_STARTED" : "ACTIVE";
-            if (evidence.status() == OrderStatus.PARTIALLY_FILLED) i.reserveRemainingBuyPrincipal();
+            OrderExecutionRules.markActive(i, evidence.status());
             if (i.sentAt == null && !stream) {
               i.sentAt =
                   Objects.requireNonNull(
@@ -1513,11 +1323,11 @@ public class TradingService implements UnsentIntentStop {
                     + control.status().mode());
             i.unknownNotification = null;
           }
-          em.persist(
+          repository.appendJournal(
               new JournalEntry(
                   clock.instant(), "ORDER_RECONCILED", i.instrumentId, i.view().toString()));
           if (!stream && !postResponse)
-            em.persist(
+            repository.appendJournal(
                 new JournalEntry(
                     clock.instant(), "ORDER_EVIDENCE_RECHECKED", i.instrumentId, i.id.toString()));
         });
@@ -1536,7 +1346,7 @@ public class TradingService implements UnsentIntentStop {
       if (id == null) return null;
     }
     final UUID linkedId = id;
-    var intent = id == null ? null : tx.execute(_ -> em.find(CopyIntent.class, linkedId));
+    var intent = id == null ? null : tx.execute(_ -> repository.intent(linkedId));
     if (intent == null || !properties.mirrorAccount().equals(evidence.accountId()))
       return new PreparedMirror(evidence, null);
     // Instrument lookup belongs outside the control transaction. Never trust stream lot size alone.
@@ -1574,11 +1384,7 @@ public class TradingService implements UnsentIntentStop {
       total =
           tx.execute(
               _ -> {
-                var known =
-                    em.createQuery(
-                            "from BrokerFillEntity f where f.intentId=:id", BrokerFillEntity.class)
-                        .setParameter("id", linkedId)
-                        .getResultList();
+                var known = repository.fills(linkedId);
                 Map<String, BigDecimal> quantities = new HashMap<>();
                 for (var f : known) quantities.put(f.tradeId, f.lots);
                 for (var f : fills) quantities.putIfAbsent(f.tradeId(), f.lots());
@@ -1628,7 +1434,7 @@ public class TradingService implements UnsentIntentStop {
   private Integer qualifiedBuyLotSize(OrderEvidence evidence) {
     if (evidence.requestId() == null || !properties.mirrorAccount().equals(evidence.accountId()))
       return null;
-    var intent = tx.execute(_ -> em.find(CopyIntent.class, evidence.requestId()));
+    var intent = tx.execute(_ -> repository.intent(evidence.requestId()));
     if (intent == null || !"BUY".equals(intent.side)) return null;
     boolean terminal =
         evidence.status() == OrderStatus.REJECTED || evidence.status() == OrderStatus.CANCELLED;
@@ -1718,10 +1524,10 @@ public class TradingService implements UnsentIntentStop {
                 TradeNotificationText.unknown(
                     i.instrumentId, i.side, i.executedLots, i.lots, i.skippedLots, detail));
     }
-    em.persist(
+    repository.appendJournal(
         new JournalEntry(
             clock.instant(), "ORDER_EVIDENCE_CONTRADICTION", i.instrumentId, i.id + ": " + detail));
-    em.persist(
+    repository.appendJournal(
         new JournalEntry(
             clock.instant(), "ORDER_EVIDENCE_RECHECK", i.instrumentId, i.id.toString()));
   }
@@ -1731,7 +1537,7 @@ public class TradingService implements UnsentIntentStop {
     tx.executeWithoutResult(
         _ -> {
           control.gate();
-          CopyIntent i = em.find(CopyIntent.class, id, LockModeType.PESSIMISTIC_WRITE);
+          CopyIntent i = repository.lockIntent(id);
           if (!independentConfirmed
               || !Set.of("FINAL", "HALTED", "RETRIED").contains(i.status)
               || actualCommission == null
@@ -1740,7 +1546,7 @@ public class TradingService implements UnsentIntentStop {
           i.reservedMoney = BigDecimal.ZERO;
           i.commissionReserve = BigDecimal.ZERO;
           i.actualCommission = actualCommission;
-          em.persist(
+          repository.appendJournal(
               new JournalEntry(
                   clock.instant(),
                   "COMMISSION_RECONCILED",
@@ -1750,10 +1556,10 @@ public class TradingService implements UnsentIntentStop {
   }
 
   private MirrorPosition position(String instrument) {
-    MirrorPosition p = em.find(MirrorPosition.class, instrument, LockModeType.PESSIMISTIC_WRITE);
+    MirrorPosition p = repository.lockPosition(instrument);
     if (p == null) {
       p = new MirrorPosition(instrument);
-      em.persist(p);
+      repository.addMirrorPosition(p);
     }
     return p;
   }
@@ -1762,7 +1568,7 @@ public class TradingService implements UnsentIntentStop {
     tx.executeWithoutResult(
         _ -> {
           control.gate();
-          CopyIntent i = em.find(CopyIntent.class, id, LockModeType.PESSIMISTIC_WRITE);
+          CopyIntent i = repository.lockIntent(id);
           if (Set.of("WAITING", "HALTED").contains(i.status)) skipInside(i, reason);
         });
   }
@@ -1786,7 +1592,7 @@ public class TradingService implements UnsentIntentStop {
             i.recoveryFirstTarget, i.recoverySecondTarget, i.lots, i.executedLots);
     allocation(i.recoveryFirstBuy, i.instrumentId, shares.getFirst());
     allocation(i.recoverySecondBuy, i.instrumentId, shares.getLast());
-    em.persist(
+    repository.appendJournal(
         new JournalEntry(
             clock.instant(),
             "RECOVERY_ALLOCATION",
@@ -1795,8 +1601,9 @@ public class TradingService implements UnsentIntentStop {
   }
 
   private void allocation(String source, String instrument, long lots) {
-    var row = em.find(HoldingAllocation.class, source);
-    if (row == null) em.persist(new HoldingAllocation(source, instrument, lots));
+    var row = repository.allocation(source);
+    if (row == null)
+      repository.addHoldingAllocation(new HoldingAllocation(source, instrument, lots));
     else row.lots = lots;
   }
 
@@ -1820,7 +1627,7 @@ public class TradingService implements UnsentIntentStop {
         tx.execute(
             _ -> {
               control.gate();
-              var old = em.find(CopyIntent.class, original.id, LockModeType.PESSIMISTIC_WRITE);
+              var old = repository.lockIntent(original.id);
               if (!"HALTED".equals(old.status)) return null;
               var retry = new CopyIntent();
               retry.id = UUID.randomUUID();
@@ -1842,8 +1649,8 @@ public class TradingService implements UnsentIntentStop {
               retry.recoveryFirstTarget = old.recoveryFirstTarget;
               retry.recoverySecondTarget = old.recoverySecondTarget;
               old.status = "RETRIED";
-              em.persist(retry);
-              em.persist(
+              repository.addCopyIntent(retry);
+              repository.appendJournal(
                   new JournalEntry(
                       clock.instant(),
                       "HALT_RETRY_PREPARED",

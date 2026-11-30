@@ -149,7 +149,7 @@ if($EnvironmentFile) {
 $compose+=@('-f',(Join-Path $PSScriptRoot 'compose.yaml'),'-f',(Resolve-Path -LiteralPath $ComposeOverride).Path)
 $configuration=Read-DockerJson ($compose+@('config','--format','json'))
 if($configuration.name -cne $Project){throw 'Resolved Compose project does not match'}
-if(@($configuration.services.PSObject.Properties | Where-Object Name -notin @('app','db')).Count -gt 0){throw 'Preview requires only the app and db services'}
+if(@($configuration.services.PSObject.Properties | Where-Object Name -notin @('app','db','frontend')).Count -gt 0 -or -not $configuration.services.frontend){throw 'Preview requires only the app, db and frontend services'}
 Assert-OfflineEnvironment $configuration.services.app.environment
 if($configuration.services.app.command -or $configuration.services.app.entrypoint){throw 'Preview refuses Compose command/entrypoint overrides'}
 foreach($network in $configuration.networks.PSObject.Properties) {
@@ -160,22 +160,20 @@ if($configuration.volumes.database.external -or $configuration.volumes.database.
 }
 $app=Read-RunningContainer 'app'
 $database=Read-RunningContainer 'db'
+$frontend=Read-RunningContainer 'frontend'
+if($configuration.services.frontend.command -or $configuration.services.frontend.entrypoint -or $frontend.Config.Cmd -or ($frontend.Config.Entrypoint -join '|') -cne 'nginx|-g|daemon off;'){throw 'Preview requires the standard frontend entry point'}
+if(@($frontend.Mounts).Count -gt 0){throw 'Preview refuses frontend configuration mounts'}
 Assert-OfflineEnvironment $app.Config.Env
 if(($app.Config.Entrypoint -join '|') -cne 'java|-jar|/app/orbita.jar' -or $app.Config.Cmd) {
     throw 'Preview requires the standard Orbita application entry point without extra arguments'
 }
-$ports=@($app.HostConfig.PortBindings.'8080/tcp')
+$ports=@($frontend.HostConfig.PortBindings.'8080/tcp')
 if($ports.Count -eq 0){throw 'Preview requires an owner interface bound to loopback'}
 foreach($port in $ports){if($port.HostIp -cne '127.0.0.1'){throw 'Preview requires loopback-only HTTP exposure'}}
-foreach($binding in $app.HostConfig.PortBindings.PSObject.Properties){if($binding.Name -cne '8080/tcp'){throw 'Preview refuses additional published application ports'}}
+foreach($binding in $frontend.HostConfig.PortBindings.PSObject.Properties){if($binding.Name -cne '8080/tcp'){throw 'Preview refuses additional published frontend ports'}}
+if(@($app.HostConfig.PortBindings.PSObject.Properties).Count -gt 0){throw 'Preview refuses a published backend port'}
 if(@($database.HostConfig.PortBindings.PSObject.Properties).Count -gt 0){throw 'Preview refuses a published database port'}
 foreach($mount in $app.Mounts) {
-    # The maintained runtime inherits the postgres image's anonymous VOLUME. It is not
-    # an Orbita database or configuration mount and must not be supplied by Compose.
-    if($mount.Destination -eq '/var/lib/postgresql/data' -and $mount.Type -eq 'volume' -and $mount.Name -cmatch '^[a-f0-9]{64}$') {
-        if(@($configuration.services.app.volumes | Where-Object target -eq '/var/lib/postgresql/data').Count -gt 0){throw 'Preview refuses an explicitly mounted application PostgreSQL volume'}
-        continue
-    }
     if($mount.Destination -notin @('/usb','/var/lib/orbita/backups')){throw 'Preview refuses additional app configuration/credential mounts'}
 }
 $dataMount=@($database.Mounts | Where-Object Destination -eq '/var/lib/postgresql/data')

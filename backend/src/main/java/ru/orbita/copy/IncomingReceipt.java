@@ -1,23 +1,51 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.*;
 import java.time.Instant;
 
-@Entity
-@Table(name = "incoming_receipt")
 public class IncomingReceipt {
-  @Id String id;
+  String id;
 
-  @Column(nullable = false)
   Instant firstReceived;
 
   Instant firstEarliest;
   Instant firstLatest;
 
-  protected IncomingReceipt() {}
+  public IncomingReceipt() {}
 
   IncomingReceipt(String id, Instant at) {
     this.id = id;
     firstReceived = at;
+  }
+
+  public String getId() {
+    return id;
+  }
+
+  public void setId(String value) {
+    id = value;
+  }
+
+  public Instant getFirstReceived() {
+    return firstReceived;
+  }
+
+  public void setFirstReceived(Instant value) {
+    firstReceived = value;
+  }
+
+  public Instant getFirstEarliest() {
+    return firstEarliest;
+  }
+
+  public void setFirstEarliest(Instant value) {
+    firstEarliest = value;
+  }
+
+  public Instant getFirstLatest() {
+    return firstLatest;
+  }
+
+  public void setFirstLatest(Instant value) {
+    firstLatest = value;
   }
 }

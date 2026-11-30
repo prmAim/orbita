@@ -1,10 +1,40 @@
 # Архитектура локального приложения
 
+Ниже описана текущая реализация. Принятая 28 ноября 2026 года целевая
+архитектура с отдельными frontend/backend/db и границами DTO/Repository
+зафиксирована в [ADR-0003](../adr/0003-deployment-and-application-boundaries.md).
+Разделение поставки и HTTP DTO реализованы. Repository/DAO выделены в account,
+для migration-сценариев operations, уведомлений, связи с брокером и учётных
+данных владельца. В торговом ядре выделены репозитории control/capital,
+copy/trading, сверки и восстановления, manual/acceptance и журналов источника
+и свидетельств. ControlState/InstrumentState, CopyIntent/MirrorPosition и
+SourceExecutionState/HoldingAllocation и IncomingReceipt/MirrorTradeReceipt
+отделены от JPA. Завершено также разделение BrokerFill/ShadowCheck и
+SourceExecutionAlias/SourceExecutionAliasId: все отображения copy находятся
+в copy.persistence, корневой пакет защищён проверкой отсутствия ORM/JDBC.
+Сохранены составной ключ alias, ограничения БД и транзакционные границы.
+Подробности — в [протоколе](../development/final-copy-domain-validation-20261129.md).
+Расчёты и проверки исходных исполнений, ресурсов покупки, переходов заявок,
+ручных позиций, сверки, восстановления, приёмки и капитала выделены в доменные
+компоненты без Spring/ORM. Сервисы сохраняют транзакционные сценарии и I/O;
+карта ответственности — в [протоколе правил](../development/domain-rules-validation-20261129.md).
+JournalEntry также отделён от JPA: отображение JournalEntryEntity находится в
+journal.persistence; генерация journal_seq передаёт ID исходному объекту в
+прежней транзакции. JPQL-имя JournalEntry и схема сохранены.
+Границы защищены [проверками production-байткода](../development/architecture-boundaries.md)
+и отдельным job architecture; инфраструктурные разрешения перечислены явно.
+Этапы и критерии — в
+[плане изменений](../development/architecture-transition.md).
+
 Сервер находится в `backend/` и собирается Maven Wrapper под JDK 25.
 Spring Boot 4.1.2 управляет Hibernate и PostgreSQL-драйвером; схема принадлежит
 версионированным миграциям Flyway, Hibernate проверяет её при запуске.
-Веб-интерфейс TypeScript находится в `frontend/`; Docker собирает его
-статические файлы и помещает их в исполняемый JAR.
+Веб-интерфейс TypeScript находится в `frontend/` и собирается в `frontend/dist`.
+Его отдельный nginx-контейнер раздаёт статику и проксирует запросы backend.
+В JAR интерфейс не включается. Compose-сервис `app` остаётся именем backend
+для совместимости скриптов; `frontend` публикует локальный порт 8086,
+`app` и `db` доступны только по внутренней сети. Java-образ содержит клиентские
+утилиты PostgreSQL 17.11 для совместимости замороженного backup, без сервера БД.
 
 ## Границы модулей
 
@@ -24,11 +54,237 @@ Spring Boot 4.1.2 управляет Hibernate и PostgreSQL-драйвером;
 - `ru.orbita.journal`: постоянные факты и решения с возрастающим номером.
 - `ru.orbita.notifications`: транзакционный исходящий журнал уведомлений,
   доставка Telegram, раздельный учёт ручных и автоматических попыток.
-- `ru.orbita.web`: HTTP DTO, доступ владельца и команды.
-- `ru.orbita.operations`: создание, проверка и перенос версий резервных копий.
+- `ru.orbita.web`: HTTP-контроллеры, доступ владельца и команды;
+  предметные Request/Response DTO находятся в `<модуль>.api.dto`.
+- `ru.orbita.operations`: сверка переноса приложения; прежние создание,
+  проверка и перенос резервных копий остаются замороженной областью.
 - `ru.orbita.runtime`: явный барьер завершения очистки при запуске. Он не
   зависит от включения торгового обработчика; административный сброс пароля
   этот барьер не открывает и состояние торговли не меняет.
+
+## HTTP-контракты
+
+Контроллеры преобразуют внутренние результаты сервисов в отдельные record DTO
+модулей account, control, copy, journal, notifications, operations, time и valuation.
+Транспортный `CsrfResponse` находится в `web.dto`. Имена маршрутов, JSON-полей,
+статусы HTTP, null и правила проверки входных данных сохранены. SSE и ProblemDetail
+остаются стандартными транспортными типами. `/api/backups` сохраняет прежний
+`BackupService.View`: это явное исключение для замороженного backup.
+
+`AccountResponseMapper` адаптирует существующие Map-проекции к типизированным
+ответам через настроенный JsonMapper; неизвестное поле вызывает ошибку, а не
+молчаливую потерю данных. Это переходная граница HTTP, не новый слой хранения:
+сервисы и JSONB-проекции пока сохраняют свои типы. Денежные строки и сохранённые
+ISO-строки времени не пересчитываются. `operationIds` отсутствует в списках
+заявок и вложенных исполнениях, но присутствует в их точных ответах. Набор секций
+`freshness` остаётся динамическим, значения секций типизированы.
+
+`AccountPageRequest` использует прежний `AccountQuery.parse` как единственный
+источник whitelist, значений по умолчанию и валидации, затем передаёт сервису
+`AccountQuery`. Тела permit, pause и migration выделены в отдельные Request DTO;
+валидация manifest по-прежнему выполняется сценарием MigrationService.
+Транзакции, SQL, торговые правила и схема БД на этом этапе не меняются.
+
+Примеры прежнего wire-контракта зафиксированы в
+`backend/src/test/resources/contracts/http-dto.json`; `HttpDtoContractTest`
+проверяет их через MockMvc. `AccountReadIT` дополнительно сравнивает HTTP JSON
+с прежней сервисной моделью на PostgreSQL. Результаты и ограничения текущего
+прогона — в [протоколе DTO](../development/http-dto-validation-20261128.md).
+
+## Доступ к данным account и operations
+
+`AccountReadService` зависит от двух интерфейсов своего предметного модуля:
+`AccountReadRepository` хранит документы модели чтения, freshness и revision,
+а `AccountLedgerRepository` читает локальные торговые факты и журнал.
+Реализации `JpaAccountReadRepository` и `JpaAccountLedgerRepository` находятся
+в `account.persistence`. Прежний конкретный `AccountReadStore` заменён этой
+границей; преобразование JSON выделено в `AccountDocumentCodec` и не требует БД.
+
+`AccountProjection` получает типизированные записи намерений, исходных исполнений,
+позиций, состояний инструментов, подтверждённых сделок и журнала. JDBC-строки,
+имена колонок и JDBC-типы за пределы адаптера не выходят. Существующие JSONB
+документы остаются Map внутри модели чтения; HTTP-граница по-прежнему преобразует
+их в DTO. Перенос не меняет формат сохранённых проекций.
+
+`MigrationService` использует `MigrationRepository`; его единственная реализация
+находится в `operations.persistence`. Адаптер последовательно передаёт записи
+префикса журнала через синхронный callback, закрывая JPA stream до возврата.
+Формирование отпечатков, проверка manifest, обращение к истории брокера и
+формирование результата остаются в сервисе.
+
+Транзакциями управляют сценарии. Account сохраняет `REPEATABLE READ`, блокировку
+по счёту и повтор при конфликте; чтение брокера предшествует транзакции записи.
+Migration сохраняет read-only снимок, а запись проверки выполняет после него
+в отдельном application TransactionTemplate (REQUIRED: присоединяется к внешней
+транзакции, если она существует), как прежняя JDBC-запись после snapshot.
+Адаптеры используют тот же DataSource и не открывают собственных транзакций.
+
+Обычные чтения и обновления перенесены на JPA/JPQL. Scalar-проекции с COMMIT
+flush mode сохраняют видимость прежних JDBC-чтений, не публикуя ожидающие
+изменения торгового контекста. JSON хранится в прежнем JSONB-формате и читается
+как raw String с последующим декодированием общим codec.
+PostgreSQL advisory-lock, JSONB-предикаты и условные upsert остаются в
+`JdbcAccountReadDao`; общий snapshot-хеш состояния остаётся специализированной
+операцией `JpaAccountLedgerRepository`. Полный реестр исключений и условия
+закрытия — в [остатке плана](../development/sql-completion-plan.md).
+Backup не входит в этот рефакторинг.
+Проверки и карта транзакций — в
+[протоколе Repository/DAO](../development/repository-dao-validation-20261128.md).
+
+## Доступ к данным уведомлений, связи и учётных данных
+
+`NotificationService` использует `NotificationRepository`, `BrokerConnectivityService`
+— `BrokerConnectivityRepository`, а `OwnerCredentials` — `OwnerCredentialRepository`.
+Единственные реализации находятся в `notifications.persistence`, `broker.persistence`
+и `web.persistence`. Порты не возвращают SQL-типы и не зависят от сервисов.
+
+В сервисах остаются правила повторов, разрешения уведомлений, переходов связи,
+валидации пароля и границы транзакций. Адаптеры скрывают SQL и отображение строк.
+Отправка Telegram следует после фиксации попытки и не держит её транзакцию.
+Обычный выбор очереди пропускает занятые строки, а выбор просроченной ручной
+попытки ожидает блокировку для сохранения её приоритета. Смена пароля/блокировка
+и PostgreSQL-сигнал отзыва сессий участвуют в одной транзакции.
+
+Схема, HTTP DTO и публичные результаты сервисов сохранены. CRUD владельца и
+состояния связи выполняется через `JpaOwnerCredentialRepository` и
+`JpaBrokerConnectivityRepository`. `generation` увеличивается атомарным JPQL
+update; `changed_at` берётся из времени транзакции PostgreSQL. Чтения владельца
+возвращают скалярные значения, не кэшированную entity. Связь блокируется через
+`PESSIMISTIC_WRITE`; адаптер освобождает entity из persistence context после
+снимка, сохраняя блокировку строки до завершения транзакции. Чтение режима
+управления использует `FlushModeType.COMMIT`, чтобы не сбрасывать его ожидающие
+изменения. Запись журнала через JPA явно flush-ится в транзакции вызывающего
+сервиса, обеспечивая видимость для последующих JDBC-чтений и немедленную ошибку.
+
+В этих адаптерах JDBC оставлен только для `pg_notify` (отзыв после commit) и
+`INSERT ... ON CONFLICT DO NOTHING` (конкурентная инициализация singleton без
+ошибки уникальности). Специализированный SQL очереди уведомлений не менялся.
+`AccessEvents` отвечает за SSE-контракт, а отдельный
+`web.persistence.PostgresAccessRevocationEvents` за выделенное соединение,
+LISTEN, heartbeat и переподключение. Порт `AccessRevocationEvents` не зависит
+от HTTP или JDBC. Результаты — в
+[протоколе завершающего аудита](../development/owner-connectivity-jpa-validation-20261130.md).
+
+`NotificationRepository` реализует `JpaNotificationRepository`: обычные операции,
+проекции и блокировки выполняются через JPA/JPQL. Только lockCandidate и
+lockInterrupted делегируются JdbcNotificationQueueDao с прежним SKIP LOCKED.
+Просроченная ручная попытка по-прежнему ждёт блокировку, сохраняя приоритет.
+Изменение текста журнала синхронизирует managed JournalEntryEntity, чтобы
+последующий flush не восстановил старый текст. Счётчик version не является
+ORM-аннотацией @Version. Транзакции остаются в NotificationService, Telegram
+вызывается после commit захвата. Подробности — в
+[протоколе уведомлений](../development/notification-jpa-validation-20261130.md).
+
+## Граница доступа к данным управления
+
+`ControlService` использует `ControlRepository` с `JpaControlRepository`:
+блокировки singleton/инструментов, поиск сущностей, журнал и запросы допуска
+скрыты в адаптере. Транзакции и правила управления остаются в сервисе.
+`CapitalCandidateService` использует `CapitalCandidateRepository` с
+`JpaCapitalCandidateRepository`; запись чисел, чтение принятого значения и
+условные переходы состояния кандидата выполняются через типизированный порт.
+
+Протокол [ADR-0002](../adr/0002-timed-capital-candidates.md) сохранён: отдельный
+commit кандидата предшествует подтверждению и продвижению ссылки, при этом
+внешняя блокировка управления не освобождается между этими действиями.
+`ControlState`/`InstrumentState` — доменные Java-модели без ORM-аннотаций.
+JPA-отображение находится в `control.persistence.ControlStateEntity` и
+`InstrumentStateEntity`. Каждая entity владеет доменным состоянием и отображает
+его свойства через property access; технические id singleton и version остаются
+в persistence. Это сохраняет identity в транзакции, dirty checking и query
+auto-flush без дополнительных транзакций и ручных commit-hooks.
+`ControlRepository` возвращает доменные объекты, используемые только внутри
+текущей транзакции; сущности не выходят из адаптеров. Правила running и
+shadowQualified принадлежат ControlState, координация остальных переходов
+пока остаётся в ControlService. Результаты — в
+[протоколе доменных состояний](../development/control-domain-validation-20261129.md).
+
+Новые порты и адаптеры включены в `AlgorithmVersion`, чтобы изменения запросов
+также инвалидировали прежнюю теневую квалификацию. Карта транзакций, ограничения
+и проверки — в [протоколе управления](../development/control-repository-validation-20261128.md).
+
+## Граница доступа к данным копирования и торговли
+
+Граница хранения для `CopyService` и `TradingService` выделена в
+`CopyRepository`/`JpaCopyRepository` и `TradingRepository`/`JpaTradingRepository`
+в модуле `copy`; реализации находятся в `copy.persistence`. JPQL, параметры
+выборок, pessimistic locking, persist/remove и явный flush принадлежат адаптерам.
+Нативного SQL в этих адаптерах нет: операции используют JPA/Hibernate.
+
+Сценарии принятия исполнения, расчёт лотов, дедупликация, слияние alias/receipt,
+резервирование, отправка/отмена и сверка остаются в сервисах. TransactionTemplate
+и MANDATORY для `discardUnsent` сохранены. Адаптеры не открывают транзакций:
+управляемые сущности и журнал участвуют в контексте вызывающего сервиса.
+Явный flush при удалении объединяемого исполнения/receipt остаётся в прежней
+точке сценария. SEND_STARTED/CANCEL_STARTED фиксируются до внешнего вызова.
+
+Курсор очереди `TradingRepository.QueuePosition` задаёт пару prioritySequence/UUID;
+адаптер хранит запрос keyset pagination, сервис — обход с верхней границей,
+лимит прохода и порядок обращения к брокеру. Лимиты и сортировка сохранены.
+Порты и адаптеры включены в fingerprint `AlgorithmVersion`. CopyIntent и
+MirrorPosition отделены от JPA: отображение находится в CopyIntentEntity и
+MirrorPositionEntity пакета copy.persistence. Property access сохраняет
+dirty checking исходного доменного объекта после persist и его identity между
+адаптерами в одной транзакции. Технические версии принадлежат entity.
+Фабрика намерения принимает обычные данные исполнения; существующие View/DTO
+сохранены. Остальные JPA-модели пока пересекают границу портов.
+Проверки разделения — в [протоколе доменных моделей copy](../development/copy-domain-validation-20261129.md).
+Исходное выделение репозиториев описано в
+[протоколе Copy/Trading](../development/copy-trading-repository-validation-20261128.md).
+
+Исходное исполнение теперь представлено доменным `SourceExecutionState`, а
+`SourceExecutionEntity` находится только в `copy.persistence`. `HoldingAllocation`
+также отделён от `HoldingAllocationEntity`. Property access сохраняет общее
+состояние в транзакции и dirty checking; уникальность account/trade, точность
+коэффициентов и порядок remove + flush при слиянии исполнений сохранены.
+Имена JPQL, таблицы и схема не менялись. Подробности — в
+[протоколе исходных исполнений](../development/source-domain-validation-20261129.md).
+
+## Граница доступа к данным сверки и восстановления
+
+`ReconciliationService` использует `ReconciliationRepository` с
+`copy.persistence.JpaReconciliationRepository`; `PositionRecoveryService` —
+`PositionRecoveryRepository` с `copy.persistence.JpaPositionRecoveryRepository`.
+JPQL, find и persist находятся в адаптерах; правила сверки, обработка исходных
+циклов, коррекции лотов и уведомления остаются в сервисах. JDBC здесь не нужен.
+
+Границы TransactionTemplate сохранены: reconcile сначала выбирает кандидатов
+приёмки, затем читает брокерские позиции, отдельно обновляет снимки и после
+сверки подтверждает кандидатов. Внешние вызовы не обёрнуты новой транзакцией.
+recover остаётся одной транзакцией под блокировкой control.gate. Адаптеры не
+открывают своих транзакций, не добавляют блокировок или flush; managed entities
+сохраняют dirty checking. Их отделение от доменного ядра пока не выполнено.
+Все четыре новых типа включены в AlgorithmVersion. Результаты и карта границ —
+в [протоколе сверки/восстановления](../development/reconciliation-repository-validation-20261128.md).
+
+## Граница доступа к данным ручной сверки и приёмки
+
+`ManualReconciliationService` использует `ManualReconciliationRepository` /
+`copy.persistence.JpaManualReconciliationRepository`, а `AcceptanceService` —
+`AcceptanceRepository` / `copy.persistence.JpaAcceptanceRepository`. Запросы,
+запись сущностей и PESSIMISTIC_WRITE позиции находятся в адаптерах.
+Прикладные правила, JSON независимой истории, расчёт префикса и RUB-оценка
+остаются в сервисах; native SQL этим операциям не нужен.
+
+Ручная сверка сохраняет транзакцию на сделку и порядок control.gate → dedup →
+блокировка позиции → запись receipt/журнала. Теневая и live-приёмка сохраняют
+отдельные чтения и транзакции записи; обращения к брокеру не оборачиваются
+новой транзакцией. Порты пока возвращают существующие managed entities.
+Потоки двух ограниченных выборок закрываются адаптером до возврата результата.
+Новые порты/адаптеры включены в AlgorithmVersion. Карта границ и проверки —
+в [протоколе manual/acceptance](../development/manual-acceptance-repository-validation-20261129.md).
+
+`DurableSourceFeedJournal` обращается к `SourceFeedRepository` /
+`copy.persistence.JpaSourceFeedRepository`, а `OrderEvidenceJournal` — к
+`OrderEvidenceRepository` / `copy.persistence.JpaOrderEvidenceRepository`.
+Транзакции и бизнес-решения остаются в журналах: приём свидетельства с flush
+в REQUIRES_NEW, обработка и маркер применения в транзакции вызывающего сценария,
+блокировка control перед сохранением первой отметки поступления источника.
+Адаптеры содержат JPA-запросы и специализированные JSONB-выборки истории,
+причин и связей. Формат конверта и protobuf, порядок replay, лимиты 200/201
+и проверка однозначности UUID сохранены. Порты/адаптеры включены в AlgorithmVersion.
+Подробности и результаты — в
+[протоколе журналов](../development/evidence-journal-repository-validation-20261129.md).
 
 ## Свидетельства SDK по заявке (Ф-04 / A1)
 

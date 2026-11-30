@@ -15,6 +15,12 @@ PostgreSQL 17.11 и Hibernate. Интерфейс написан на TypeScript
 [описании модулей](docs/architecture/application.md), доказательства сценариев —
 в [матрице приёмки v0.147](docs/acceptance/scenarios-v0.147.md).
 Решение о сессии веб-интерфейса: [ADR-0001](docs/adr/0001-local-web-session.md).
+Принятая целевая архитектура раздельных frontend/backend/db и слоёв DTO/Repository:
+[ADR-0003](docs/adr/0003-deployment-and-application-boundaries.md).
+[Поэтапный план перехода](docs/development/architecture-transition.md) описывает
+этапы изменений: поставка разделена на frontend, backend (`app`) и `db`;
+DTO, Repository/DAO и доменные компоненты выделены; границы закреплены
+автоматическими проверками. Backup остаётся вне перехода.
 Разделы «Активы», «Инструменты» и «Операции» описаны в
 [архитектуре панели](docs/architecture/panel-foundation.md); источники данных —
 в [контракте SDK](docs/architecture/account-read.md) и
@@ -89,7 +95,7 @@ python tools/check_demo_schema.py
 python tools/check_dev_environment.py --java-home "<каталог JDK 25>"
 ```
 
-Сначала собрать интерфейс (Node.js и npm):
+Интерфейс собирается независимо в `frontend/dist` (Node.js и npm):
 
 ```powershell
 cd frontend
@@ -99,19 +105,28 @@ npm run build
 cd ..
 ```
 
-Сборка помещает статические файлы в игнорируемый каталог ресурсов сервера.
-Затем Java (JDK 25 и Docker для интеграционных проверок):
+Статика остаётся в игнорируемом `frontend/dist` и не включается в JAR.
+Независимая проверка Java (JDK 25 и Docker для интеграционных проверок):
 
 ```powershell
 cd backend
-.\mvnw.cmd spotless:check verify
+.\mvnw.cmd clean spotless:check verify
 cd ..
 ```
 
 Для изменения форматирования: `.\mvnw.cmd spotless:apply`.
+
+Границы domain/application/HTTP/persistence автоматически проверяются в Maven
+и отдельном CI job: [правила и быстрый запуск](docs/development/architecture-boundaries.md).
+Порядок обновления с сохранением данных — в
+[эксплуатационной инструкции](docs/operations/local-application.md).
 При параллельной разработке передавайте отдельный абсолютный каталог
 `-Dorbita.build.directory=...` каждому сборочному процессу.
 TypeScript: из `frontend/` выполнить `npm ci`, `npm run typecheck`, `npm run build`.
+
+Сквозная проверка трёх сервисов: `python tools/check_split_deployment.py`.
+Она создаёт новый изолированный Compose-проект с синтетической БД и удаляет
+только его контейнеры и тома. Подробности — в [порядке проверок](docs/development/checks.md).
 
 Python:
 

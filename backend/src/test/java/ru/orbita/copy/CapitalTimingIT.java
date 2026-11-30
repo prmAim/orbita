@@ -25,7 +25,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Role;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DelegatingDataSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -522,34 +521,56 @@ class CapitalTimingIT {
           .migrate();
 
       clock.now = Instant.parse("2026-11-20T10:00:00Z");
-      var localNotifications =
-          new NotificationService(
-              legacyDatabase,
-              new TransactionTemplate(new DataSourceTransactionManager(dataSource)),
-              telegram,
-              clock,
-              readiness);
-      localNotifications.deliverDue();
+      var factory = new org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean();
+      factory.setDataSource(dataSource);
+      factory.setJpaVendorAdapter(
+          new org.springframework.orm.jpa.vendor.HibernateJpaVendorAdapter());
+      factory.setPackagesToScan(
+          "ru.orbita.notifications.persistence", "ru.orbita.journal.persistence");
+      factory.setJpaPropertyMap(
+          java.util.Map.of(
+              "hibernate.hbm2ddl.auto",
+              "validate",
+              "hibernate.physical_naming_strategy",
+              "org.hibernate.boot.model.naming.PhysicalNamingStrategySnakeCaseImpl"));
+      factory.afterPropertiesSet();
+      try {
+        var localNotifications =
+            new NotificationService(
+                new ru.orbita.notifications.persistence.JpaNotificationRepository(
+                    org.springframework.orm.jpa.SharedEntityManagerCreator
+                        .createSharedEntityManager(factory.getObject()),
+                    new ru.orbita.notifications.persistence.JdbcNotificationQueueDao(
+                        legacyDatabase)),
+                new TransactionTemplate(
+                    new org.springframework.orm.jpa.JpaTransactionManager(factory.getObject())),
+                telegram,
+                clock,
+                readiness);
+        localNotifications.deliverDue();
 
-      var first = localNotifications.get(firstErrorId);
-      var second = localNotifications.get(secondErrorId);
-      assertThat(first.text())
-          .startsWith(firstOwnerText.substring(0, firstOwnerText.indexOf("\nИдентификатор")))
-          .contains(firstResolution, firstErrorId.toString());
-      assertThat(first.resolvedAt()).isEqualTo(firstEndedAt);
-      assertThat(first.resolutionText()).isEqualTo(firstResolution);
-      assertThat(first.retryAnnotatedNotificationOnCompletion()).isTrue();
-      assertThat(first.nextAttemptAt()).isEqualTo(firstRetryAt);
-      assertThat(second.text())
-          .startsWith(secondOwnerText.substring(0, secondOwnerText.indexOf("\nИдентификатор")))
-          .contains(secondResolution, secondErrorId.toString());
-      assertThat(second.resolvedAt()).isEqualTo(secondEndedAt);
-      assertThat(second.resolutionText()).isEqualTo(secondResolution);
-      assertThat(second.retryAnnotatedNotificationOnCompletion()).isTrue();
-      assertThat(second.nextAttemptAt()).isEqualTo(secondRetryAt);
-      assertThat(localNotifications.get(firstRecoveryId).text()).isEqualTo(firstRecoveryText);
-      assertThat(localNotifications.get(secondRecoveryId).text()).isEqualTo(secondRecoveryText);
-      assertThat(telegram.messages).isEmpty();
+        var first = localNotifications.get(firstErrorId);
+        var second = localNotifications.get(secondErrorId);
+        assertThat(first.text())
+            .startsWith(firstOwnerText.substring(0, firstOwnerText.indexOf("\nИдентификатор")))
+            .contains(firstResolution, firstErrorId.toString());
+        assertThat(first.resolvedAt()).isEqualTo(firstEndedAt);
+        assertThat(first.resolutionText()).isEqualTo(firstResolution);
+        assertThat(first.retryAnnotatedNotificationOnCompletion()).isTrue();
+        assertThat(first.nextAttemptAt()).isEqualTo(firstRetryAt);
+        assertThat(second.text())
+            .startsWith(secondOwnerText.substring(0, secondOwnerText.indexOf("\nИдентификатор")))
+            .contains(secondResolution, secondErrorId.toString());
+        assertThat(second.resolvedAt()).isEqualTo(secondEndedAt);
+        assertThat(second.resolutionText()).isEqualTo(secondResolution);
+        assertThat(second.retryAnnotatedNotificationOnCompletion()).isTrue();
+        assertThat(second.nextAttemptAt()).isEqualTo(secondRetryAt);
+        assertThat(localNotifications.get(firstRecoveryId).text()).isEqualTo(firstRecoveryText);
+        assertThat(localNotifications.get(secondRecoveryId).text()).isEqualTo(secondRecoveryText);
+        assertThat(telegram.messages).isEmpty();
+      } finally {
+        factory.destroy();
+      }
     }
   }
 
@@ -592,7 +613,7 @@ class CapitalTimingIT {
     while (System.nanoTime() < deadline) {
       Integer blocked =
           database.queryForObject(
-              "select count(*) from pg_stat_activity where state='active' and wait_event_type='Lock' and query ilike '%n.claim_id=%' and query ilike '%for update of n%' ",
+              "select count(*) from pg_stat_activity where state='active' and wait_event_type='Lock' and query ~* 'claim_id\\s*=' and query ilike '%for%update%' ",
               Integer.class);
       if (blocked != null && blocked > 0) return;
       try {

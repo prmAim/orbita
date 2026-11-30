@@ -3,6 +3,7 @@ package ru.orbita.valuation;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.web.bind.annotation.*;
 import ru.orbita.valuation.QualifiedRateProvider.Purpose;
+import ru.orbita.valuation.api.dto.ValuationContextResponse;
 
 /**
  * Authenticated local manifest context; neither its values nor this endpoint establish an FX rate.
@@ -21,10 +22,10 @@ public class RubValuationContextController {
   }
 
   @GetMapping("/api/valuation/context")
-  public QualifiedRateFileProvider.Context context(
+  public ValuationContextResponse context(
       @RequestParam String instrumentId,
       @RequestParam String currency,
       @RequestParam Purpose purpose) {
-    return provider.context(instrumentId, currency, purpose);
+    return ValuationContextResponse.from(provider.context(instrumentId, currency, purpose));
   }
 }

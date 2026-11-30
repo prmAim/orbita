@@ -1,6 +1,7 @@
 package ru.orbita.copy;
 
-import jakarta.persistence.*;
+import static ru.orbita.copy.SourceExecutionRules.*;
+
 import java.math.*;
 import java.time.*;
 import java.util.*;
@@ -20,7 +21,7 @@ import ru.orbita.persistence.PostgresTimestampPrecision;
  */
 @Service
 public class CopyService {
-  private final EntityManager em;
+  private final CopyRepository repository;
   private final TransactionTemplate tx;
   private final ControlService control;
   private final Clock clock;
@@ -29,14 +30,14 @@ public class CopyService {
   private final TimeAuthority time;
 
   public CopyService(
-      EntityManager em,
+      CopyRepository repository,
       TransactionTemplate tx,
       ControlService control,
       Clock clock,
       OrbitaProperties properties,
       NotificationPublisher notifications,
       TimeAuthority time) {
-    this.em = em;
+    this.repository = repository;
     this.tx = tx;
     this.control = control;
     this.clock = clock;
@@ -62,7 +63,7 @@ public class CopyService {
 
   public boolean acceptRecovered(
       SourceExecution raw, SourceExecution canonical, String canonicalTradeId) {
-    validate(canonical);
+    SourceExecutionRules.validate(canonical, properties.sourceAccount());
     if (!aliasPairMatches(raw, canonical) || canonicalTradeId == null || canonicalTradeId.isBlank())
       return false;
     return tx.execute(
@@ -74,9 +75,8 @@ public class CopyService {
           if (!aliasMatches(rawAlias, canonicalTradeId, fingerprint)
               || !aliasMatches(stageAlias, canonicalTradeId, fingerprint)) return false;
 
-          var rawEvent = em.find(SourceExecutionEntity.class, key(raw.accountId(), raw.tradeId()));
-          var stageEvent =
-              em.find(SourceExecutionEntity.class, key(raw.accountId(), canonicalTradeId));
+          var rawEvent = repository.execution(key(raw.accountId(), raw.tradeId()));
+          var stageEvent = repository.execution(key(raw.accountId(), canonicalTradeId));
           if (rawAlias == null && stageAlias == null && rawEvent == null && stageEvent == null) {
             if (!canonical.tradeId().equals(canonicalTradeId)
                 || !aliasTargetsAgree(raw.accountId(), canonicalTradeId, canonicalTradeId))
@@ -95,8 +95,7 @@ public class CopyService {
                               && stageEvent != null
                           ? stageEvent.tradeId
                           : rawEvent != null ? rawEvent.tradeId : stageEvent.tradeId;
-          var targetEvent =
-              em.find(SourceExecutionEntity.class, key(raw.accountId(), targetTradeId));
+          var targetEvent = repository.execution(key(raw.accountId(), targetTradeId));
           if (targetEvent == null
               || !(canonical.tradeId().equals(canonicalTradeId)
                   || (rawAlias != null && canonical.tradeId().equals(targetTradeId)))
@@ -124,8 +123,7 @@ public class CopyService {
             mergeReceiptId(
                 key(raw.accountId(), rawEvent.tradeId),
                 key(targetEvent.accountId, targetEvent.tradeId));
-            em.remove(rawEvent);
-            em.flush();
+            repository.removeExecutionAndFlush(rawEvent);
           }
           if ("RECEIVED".equals(targetEvent.disposition) && targetEvent.sourceOrderId.isBlank())
             targetEvent.sourceOrderId = canonical.sourceOrderId();
@@ -148,7 +146,7 @@ public class CopyService {
   }
 
   private Decision accept(SourceExecution source, boolean recoveryWindowProven) {
-    validate(source);
+    SourceExecutionRules.validate(source, properties.sourceAccount());
     return tx.execute(
         _ -> {
           var gate =
@@ -156,14 +154,14 @@ public class CopyService {
                   .gate(); // single account lock also serializes coefficient acceptance and global
           // resource allocation
           String id = key(source.accountId(), source.tradeId());
-          SourceExecutionEntity event = em.find(SourceExecutionEntity.class, id);
+          SourceExecutionState event = repository.execution(id);
           if (event != null) {
             event.currency = normalizeCurrency(event.currency);
             if (event.executedAt == null
                 && source.executedAt() != null
                 && sameExceptTime(event, source)) {
               if ("RECEIVED".equals(event.disposition)) {
-                var receipt = em.find(IncomingReceipt.class, id);
+                var receipt = repository.receipt(id);
                 var current = time.bound();
                 if (recoveryWindowProven
                     || (receipt != null
@@ -185,7 +183,7 @@ public class CopyService {
             }
             return decision(event);
           }
-          event = new SourceExecutionEntity();
+          event = new SourceExecutionState();
           event.id = id;
           event.accountId = source.accountId();
           event.tradeId = source.tradeId();
@@ -198,18 +196,13 @@ public class CopyService {
           event.executedAt = source.executedAt();
           event.receivedAt = source.receivedAt();
           if (event.executedAt != null) {
-            Instant latest =
-                em.createQuery(
-                        "select max(e.executedAt) from SourceExecutionEntity e where e.instrumentId=:instrument",
-                        Instant.class)
-                    .setParameter("instrument", event.instrumentId)
-                    .getSingleResult();
+            Instant latest = repository.latestExecutionTime(event.instrumentId);
             event.requiresRecovery =
                 latest != null
                     && PostgresTimestampPrecision.normalize(event.executedAt)
                         .isBefore(PostgresTimestampPrecision.normalize(latest));
           }
-          em.persist(event);
+          repository.addSourceExecution(event);
           if (event.requiresRecovery)
             control.instrumentReconciled(
                 event.instrumentId,
@@ -218,7 +211,7 @@ public class CopyService {
                 "Нарушен порядок доставки исходных исполнений; требуется восстановление истории");
           var receipt =
               new JournalEntry(clock.instant(), "SOURCE_RECEIVED", event.instrumentId, id);
-          em.persist(receipt);
+          repository.appendJournal(receipt);
           event.receivedSequence = receipt.id();
           calculate(event, gate);
           return decision(event);
@@ -229,16 +222,11 @@ public class CopyService {
     tx.executeWithoutResult(
         _ -> {
           var gate = control.gate();
-          for (var event :
-              em.createQuery(
-                      "from SourceExecutionEntity where disposition='RECEIVED' order by receivedSequence,id",
-                      SourceExecutionEntity.class)
-                  .setMaxResults(100)
-                  .getResultList()) calculate(event, gate);
+          for (var event : repository.pendingExecutions()) calculate(event, gate);
         });
   }
 
-  private void calculate(SourceExecutionEntity event, ControlService.Gate gate) {
+  private void calculate(SourceExecutionState event, ControlService.Gate gate) {
     Instant now = clock.instant();
     if (event.executedAt == null) return;
     Instant executedAt = PostgresTimestampPrecision.normalize(event.executedAt);
@@ -275,15 +263,7 @@ public class CopyService {
     event.ratioDenominator = gate.exactCoefficient().denominator();
     event.contribution = gate.exactCoefficient().multiply(event.lots).decimal(100);
     Rational previous =
-        em
-            .createQuery(
-                "from SourceExecutionEntity e where e.sourceOrderId=:order and e.accountId=:account and e.id<>:id and e.acceptedSequence>0",
-                SourceExecutionEntity.class)
-            .setParameter("order", event.sourceOrderId)
-            .setParameter("account", event.accountId)
-            .setParameter("id", event.id)
-            .getResultList()
-            .stream()
+        repository.acceptedExecutions(event.sourceOrderId, event.accountId, event.id).stream()
             .map(e -> exactCoefficient(e).multiply(e.lots))
             .reduce(Rational.ZERO, Rational::add);
     event.newLots = CopyCalculation.increment(previous, event.lots, gate.exactCoefficient());
@@ -304,7 +284,7 @@ public class CopyService {
                 + event.contribution
                 + " increment="
                 + event.newLots);
-    em.persist(accepted);
+    repository.appendJournal(accepted);
     event.acceptedSequence = accepted.id();
     if (event.newLots == 0) return;
     var intent = new CopyIntent();
@@ -319,12 +299,12 @@ public class CopyService {
     intent.executedAt = event.executedAt;
     intent.createdAt = now;
     intent.prioritySequence = event.receivedSequence;
-    em.persist(intent);
+    repository.addCopyIntent(intent);
   }
 
-  private void skip(SourceExecutionEntity event, String reason) {
+  private void skip(SourceExecutionState event, String reason) {
     event.disposition = "SKIPPED";
-    em.persist(
+    repository.appendJournal(
         new JournalEntry(
             clock.instant(), "SOURCE_SKIPPED", event.instrumentId, event.id + " " + reason));
     notifications.publish(
@@ -335,49 +315,24 @@ public class CopyService {
   }
 
   public List<CopyIntent.View> intents() {
-    return tx.execute(
-        _ ->
-            em
-                .createQuery("from CopyIntent order by createdAt desc,id", CopyIntent.class)
-                .setMaxResults(200)
-                .getResultList()
-                .stream()
-                .map(CopyIntent::view)
-                .toList());
+    return tx.execute(_ -> repository.recentIntents().stream().map(CopyIntent::view).toList());
   }
 
   public List<MirrorPosition.View> positions() {
-    return tx.execute(
-        _ ->
-            em
-                .createQuery("from MirrorPosition order by instrumentId", MirrorPosition.class)
-                .getResultList()
-                .stream()
-                .map(MirrorPosition::view)
-                .toList());
+    return tx.execute(_ -> repository.positions().stream().map(MirrorPosition::view).toList());
   }
 
   public List<HoldingAllocation.View> holdingAllocations() {
     return tx.execute(
-        _ ->
-            em
-                .createQuery(
-                    "from HoldingAllocation order by sourceExecutionId", HoldingAllocation.class)
-                .getResultList()
-                .stream()
-                .map(HoldingAllocation::view)
-                .toList());
+        _ -> repository.holdingAllocations().stream().map(HoldingAllocation::view).toList());
   }
 
   public List<JournalEntry.View> journal(long beforeId, int limit) {
     return tx.execute(
         _ ->
-            em
-                .createQuery(
-                    "from JournalEntry where id<:before order by id desc", JournalEntry.class)
-                .setParameter("before", beforeId <= 0 ? Long.MAX_VALUE : beforeId)
-                .setMaxResults(Math.max(1, Math.min(200, limit)))
-                .getResultList()
+            repository
+                .journal(
+                    beforeId <= 0 ? Long.MAX_VALUE : beforeId, Math.max(1, Math.min(200, limit)))
                 .stream()
                 .map(JournalEntry::view)
                 .toList());
@@ -386,24 +341,21 @@ public class CopyService {
   public Optional<String> sourceOrderId(String account, String trade) {
     return tx.execute(
         _ ->
-            Optional.ofNullable(em.find(SourceExecutionEntity.class, key(account, trade)))
+            Optional.ofNullable(repository.execution(key(account, trade)))
                 .map(e -> e.sourceOrderId));
   }
 
   public Optional<SourceExecution> remembered(String account, String trade) {
     return tx.execute(
         _ ->
-            Optional.ofNullable(em.find(SourceExecutionEntity.class, key(account, trade)))
+            Optional.ofNullable(repository.execution(key(account, trade)))
                 .map(CopyService::sourceExecution));
   }
 
   public SourceFeedJournal.AliasLookup sourceExecutionAlias(SourceExecution raw) {
     return tx.execute(
         _ -> {
-          var alias =
-              em.find(
-                  SourceExecutionAliasEntity.class,
-                  new SourceExecutionAliasId(raw.accountId(), raw.tradeId()));
+          var alias = repository.alias(new SourceExecutionAliasId(raw.accountId(), raw.tradeId()));
           if (alias == null)
             return new SourceFeedJournal.AliasLookup(
                 SourceFeedJournal.AliasStatus.NONE, null, null);
@@ -423,8 +375,7 @@ public class CopyService {
                   raw.accountId(), alias.canonicalTradeId, alias.executionTradeId))
             return new SourceFeedJournal.AliasLookup(
                 SourceFeedJournal.AliasStatus.CONFLICT, null, null);
-          var canonical =
-              em.find(SourceExecutionEntity.class, key(raw.accountId(), alias.executionTradeId));
+          var canonical = repository.execution(key(raw.accountId(), alias.executionTradeId));
           if (canonical == null
               || canonical.sourceOrderId == null
               || canonical.sourceOrderId.isBlank()
@@ -445,13 +396,12 @@ public class CopyService {
         });
   }
 
-  private SourceExecutionAliasEntity findAlias(String account, String aliasTradeId) {
-    return em.find(
-        SourceExecutionAliasEntity.class, new SourceExecutionAliasId(account, aliasTradeId));
+  private SourceExecutionAlias findAlias(String account, String aliasTradeId) {
+    return repository.alias(new SourceExecutionAliasId(account, aliasTradeId));
   }
 
   private boolean aliasMatches(
-      SourceExecutionAliasEntity alias, String canonicalTradeId, String fingerprint) {
+      SourceExecutionAlias alias, String canonicalTradeId, String fingerprint) {
     return alias == null
         || (alias.canonicalTradeId.equals(canonicalTradeId)
             && alias.fingerprint.equals(fingerprint));
@@ -459,14 +409,7 @@ public class CopyService {
 
   private boolean aliasTargetsAgree(
       String account, String canonicalTradeId, String executionTradeId) {
-    var targets =
-        em.createQuery(
-                "select distinct a.executionTradeId from SourceExecutionAliasEntity a where a.id.accountId=:account and a.canonicalTradeId=:canonicalTradeId",
-                String.class)
-            .setParameter("account", account)
-            .setParameter("canonicalTradeId", canonicalTradeId)
-            .setMaxResults(2)
-            .getResultList();
+    var targets = repository.aliasTargets(account, canonicalTradeId);
     return targets.stream().allMatch(executionTradeId::equals);
   }
 
@@ -484,23 +427,22 @@ public class CopyService {
       String canonicalTradeId,
       String fingerprint) {
     if (findAlias(account, aliasTradeId) != null) return;
-    em.persist(
-        new SourceExecutionAliasEntity(
+    repository.addSourceExecutionAlias(
+        new SourceExecutionAlias(
             account, aliasTradeId, executionTradeId, canonicalTradeId, fingerprint));
   }
 
   private void mergeReceiptId(String fromId, String toId) {
     if (fromId.equals(toId)) return;
-    var from = em.find(IncomingReceipt.class, fromId);
+    var from = repository.receipt(fromId);
     if (from == null) return;
-    var to = em.find(IncomingReceipt.class, toId);
+    var to = repository.receipt(toId);
     if (to == null) {
       var replacement = new IncomingReceipt(toId, from.firstReceived);
       replacement.firstEarliest = from.firstEarliest;
       replacement.firstLatest = from.firstLatest;
-      em.remove(from);
-      em.flush();
-      em.persist(replacement);
+      repository.removeReceiptAndFlush(from);
+      repository.addIncomingReceipt(replacement);
       return;
     }
     if (from.firstReceived.isBefore(to.firstReceived)) {
@@ -508,64 +450,7 @@ public class CopyService {
       to.firstEarliest = from.firstEarliest;
       to.firstLatest = from.firstLatest;
     }
-    em.remove(from);
-  }
-
-  private static boolean aliasEventMatches(SourceExecutionEntity event, SourceExecution execution) {
-    return event.accountId.equals(execution.accountId())
-        && (knownOrderMatches(execution.sourceOrderId(), event.sourceOrderId)
-            || ("RECEIVED".equals(event.disposition) && event.sourceOrderId.isBlank()))
-        && event.instrumentId.equals(execution.instrumentId())
-        && event.side.equals(execution.side().name())
-        && event.lots.compareTo(execution.lots()) == 0
-        && event.price.compareTo(execution.price()) == 0
-        && event.currency.equalsIgnoreCase(execution.currency())
-        && (event.executedAt == null
-            || Objects.equals(
-                PostgresTimestampPrecision.normalize(event.executedAt),
-                PostgresTimestampPrecision.normalize(execution.executedAt())));
-  }
-
-  private static boolean aliasPairMatches(SourceExecution raw, SourceExecution canonical) {
-    return raw != null
-        && raw.accountId().equals(canonical.accountId())
-        && !raw.tradeId().isBlank()
-        && knownOrderMatches(raw.sourceOrderId(), canonical.sourceOrderId())
-        && raw.instrumentId().equals(canonical.instrumentId())
-        && raw.side() == canonical.side()
-        && raw.lots().compareTo(canonical.lots()) == 0
-        && raw.price().compareTo(canonical.price()) == 0
-        && raw.currency().equalsIgnoreCase(canonical.currency())
-        && Objects.equals(
-            PostgresTimestampPrecision.normalize(raw.executedAt()),
-            PostgresTimestampPrecision.normalize(canonical.executedAt()));
-  }
-
-  private static boolean knownOrderMatches(String incoming, String stored) {
-    return incoming != null && (incoming.isBlank() || incoming.equals(stored));
-  }
-
-  private static String aliasFingerprint(SourceExecution execution) {
-    try {
-      var digest = java.security.MessageDigest.getInstance("SHA-256");
-      var values =
-          List.of(
-              execution.accountId(),
-              execution.instrumentId(),
-              execution.side().name(),
-              execution.lots().stripTrailingZeros().toPlainString(),
-              execution.price().stripTrailingZeros().toPlainString(),
-              execution.currency().toUpperCase(Locale.ROOT),
-              execution.executedAt() == null ? "" : execution.executedAt().toString());
-      for (String value : values) {
-        byte[] encoded = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(encoded.length).array());
-        digest.update(encoded);
-      }
-      return HexFormat.of().formatHex(digest.digest());
-    } catch (java.security.NoSuchAlgorithmException impossible) {
-      throw new IllegalStateException("SHA-256 is unavailable", impossible);
-    }
+    repository.removeReceipt(from);
   }
 
   public void skipSource(SourceExecution source, String reason) {
@@ -573,7 +458,7 @@ public class CopyService {
     tx.executeWithoutResult(
         _ -> {
           control.gate();
-          var row = em.find(SourceExecutionEntity.class, key(source.accountId(), source.tradeId()));
+          var row = repository.execution(key(source.accountId(), source.tradeId()));
           if ("RECEIVED".equals(row.disposition)) skip(row, reason);
         });
   }
@@ -582,15 +467,15 @@ public class CopyService {
     return account.length() + ":" + account + trade;
   }
 
-  static Rational exactCoefficient(SourceExecutionEntity e) {
+  static Rational exactCoefficient(SourceExecutionState e) {
     return new Rational(e.ratioNumerator, e.ratioDenominator);
   }
 
-  private static Decision decision(SourceExecutionEntity event) {
+  private static Decision decision(SourceExecutionState event) {
     return new Decision(event.id, event.disposition, event.coefficient, event.newLots);
   }
 
-  private static SourceExecution sourceExecution(SourceExecutionEntity e) {
+  private static SourceExecution sourceExecution(SourceExecutionState e) {
     return new SourceExecution(
         e.accountId,
         e.tradeId,
@@ -602,43 +487,5 @@ public class CopyService {
         e.currency,
         e.executedAt,
         e.receivedAt);
-  }
-
-  private void validate(SourceExecution e) {
-    if (!Objects.equals(properties.sourceAccount(), e.accountId())
-        || e.tradeId() == null
-        || e.tradeId().isBlank()
-        || e.sourceOrderId() == null
-        || e.sourceOrderId().isBlank()
-        || e.instrumentId() == null
-        || e.instrumentId().isBlank()
-        || e.side() == null
-        || e.lots() == null
-        || e.lots().signum() <= 0
-        || e.price() == null
-        || e.price().signum() <= 0
-        || e.receivedAt() == null
-        || e.currency() == null)
-      throw new IllegalArgumentException("Incomplete execution identity or wrong source account");
-  }
-
-  private static boolean same(SourceExecutionEntity e, SourceExecution other) {
-    return sameExceptTime(e, other)
-        && Objects.equals(
-            PostgresTimestampPrecision.normalize(e.executedAt),
-            PostgresTimestampPrecision.normalize(other.executedAt()));
-  }
-
-  private static boolean sameExceptTime(SourceExecutionEntity e, SourceExecution other) {
-    return e.sourceOrderId.equals(other.sourceOrderId())
-        && e.instrumentId.equals(other.instrumentId())
-        && e.side.equals(other.side().name())
-        && e.lots.compareTo(other.lots()) == 0
-        && e.price.compareTo(other.price()) == 0
-        && e.currency.equalsIgnoreCase(other.currency());
-  }
-
-  private static String normalizeCurrency(String currency) {
-    return currency.toUpperCase(Locale.ROOT);
   }
 }

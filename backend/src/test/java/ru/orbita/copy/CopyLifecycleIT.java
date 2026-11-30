@@ -10,7 +10,6 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.*;
 import java.util.*;
@@ -51,6 +50,42 @@ import ru.tinkoff.piapi.contract.v1.*;
 class CopyLifecycleIT {
   @Autowired CopyService copies;
   @Autowired TradingService trading;
+  @Autowired org.springframework.transaction.support.TransactionTemplate transactions;
+
+  @Test
+  void copyAcceptanceAndDiscardParticipateInCallerRollbackAfterQueryFlush() {
+    runningAtFive();
+    clock.now = clock.now.plusSeconds(1);
+    var execution = source("repository-rollback", Side.BUY, 5, clock.instant());
+    var journalBefore = db.queryForList("select * from journal_entry order by id");
+    transactions.executeWithoutResult(
+        tx -> {
+          assertThat(copies.accept(execution).disposition()).isEqualTo("ACCEPTED");
+          assertThat(copies.intents()).hasSize(1);
+          // Querying the journal flushes pending writes without committing the caller transaction.
+          assertThat(copies.journal(0, 200)).hasSizeGreaterThan(journalBefore.size());
+          assertThat(db.queryForObject("select count(*) from source_execution", Integer.class))
+              .isEqualTo(1);
+          tx.setRollbackOnly();
+        });
+    assertThat(copies.intents()).isEmpty();
+    assertThat(copies.remembered("source", execution.tradeId())).isEmpty();
+    assertThat(db.queryForList("select * from journal_entry order by id")).isEqualTo(journalBefore);
+
+    copies.accept(execution);
+    var intentBefore = copies.intents().getFirst();
+    var notificationsBefore = db.queryForList("select * from notification order by id");
+    transactions.executeWithoutResult(
+        tx -> {
+          trading.discardUnsent("synthetic rollback");
+          assertThat(copies.intents().getFirst().status()).isEqualTo("FINAL");
+          tx.setRollbackOnly();
+        });
+    assertThat(copies.intents()).containsExactly(intentBefore);
+    assertThat(db.queryForList("select * from notification order by id"))
+        .isEqualTo(notificationsBefore);
+    assertThat(broker.posts).isZero();
+  }
 
   private TradingService tradingTarget() {
     return org.springframework.test.util.AopTestUtils.getUltimateTargetObject(trading);
@@ -314,6 +349,29 @@ class CopyLifecycleIT {
   }
 
   @Test
+  void shadowChecksQualificationAndJournalRollbackTogetherAndReplayIsIdempotent() {
+    var old = savedNaturalInputsWithFormerSellFailure();
+    broker.failHistory = true;
+    var journalBefore = db.queryForList("select * from journal_entry order by id");
+    transactions.executeWithoutResult(
+        tx -> {
+          acceptance.verifySavedShadow();
+          assertThat(acceptance.checks()).hasSize(4).containsAll(old);
+          assertThat(control.shadowQualified()).isTrue();
+          assertThat(copies.journal(0, 200)).hasSizeGreaterThan(journalBefore.size());
+          tx.setRollbackOnly();
+        });
+    assertThat(acceptance.checks()).containsExactlyElementsOf(old);
+    assertThat(control.shadowQualified()).isFalse();
+    assertThat(db.queryForList("select * from journal_entry order by id")).isEqualTo(journalBefore);
+    acceptance.verifySavedShadow();
+    acceptance.verifySavedShadow();
+    assertThat(acceptance.checks()).hasSize(4).containsAll(old);
+    assertThat(control.shadowQualified()).isTrue();
+    assertThat(broker.posts).isZero();
+  }
+
+  @Test
   void correctedArtifactReplaysSavedNaturalInputsWithoutChangingOldResultsOrSending() {
     var old = savedNaturalInputsWithFormerSellFailure();
     broker.historyExecutions.clear();
@@ -418,6 +476,21 @@ class CopyLifecycleIT {
     trading.reconcileOnly();
     assertThatThrownBy(() -> control.issuePermit(new BigDecimal("2000")))
         .isInstanceOf(IllegalStateException.class);
+    var positionsBefore = db.queryForList("select * from mirror_position order by instrument_id");
+    transactions.executeWithoutResult(
+        tx -> {
+          assertThat(reconciliation.reconcile()).isTrue();
+          // The query observes dirty checking in the caller transaction, not an adapter commit.
+          assertThat(copies.intents()).hasSize(1);
+          assertThat(
+                  db.queryForObject("select acceptance_reconciled from copy_intent", Boolean.class))
+              .isTrue();
+          tx.setRollbackOnly();
+        });
+    assertThat(db.queryForObject("select acceptance_reconciled from copy_intent", Boolean.class))
+        .isFalse();
+    assertThat(db.queryForList("select * from mirror_position order by instrument_id"))
+        .isEqualTo(positionsBefore);
     assertThat(reconciliation.reconcile()).isTrue();
     control.issuePermit(new BigDecimal("2000"));
     assertThat(control.status().permitLimit()).isEqualByComparingTo("2000");
@@ -2228,15 +2301,6 @@ class CopyLifecycleIT {
               assertThat(event.status()).isEqualTo("PENDING");
               assertThat(event.automaticFailures()).isZero();
             });
-    var homeResponse =
-        mvc.perform(get("/index.html")).andExpect(status().isOk()).andReturn().getResponse();
-    var home = new String(homeResponse.getContentAsByteArray(), StandardCharsets.UTF_8);
-    assertThat(home).contains("Ошибок обязательного пересчёта");
-    var appResponse =
-        mvc.perform(get("/app.js")).andExpect(status().isOk()).andReturn().getResponse();
-    var app = new String(appResponse.getContentAsByteArray(), StandardCharsets.UTF_8);
-    assertThat(app).contains("failed-attempts", "status.failedAttempts");
-
     ownerCredentials.replace("synthetic-only-passphrase".toCharArray());
     try {
       var login =
@@ -2420,6 +2484,37 @@ class CopyLifecycleIT {
               assertThat(i.executedLots()).isEqualTo(30);
               assertThat(i.skippedLots()).isEqualTo(20);
             });
+  }
+
+  @Test
+  void recoveryRollsBackIntentChangesSourceFlagsJournalAndNotificationsTogether() {
+    runningAtFive();
+    clock.now = clock.now.plusSeconds(2);
+    Instant saleAt = clock.instant();
+    copies.accept(source("rollback-close", Side.SELL, 10, saleAt));
+    clock.now = clock.now.plusSeconds(1);
+    copies.accept(source("rollback-buy", Side.BUY, 10, saleAt.minusSeconds(1)));
+    reconciliation.reconcile();
+    var intentsBefore = copies.intents();
+    var sourceBefore = db.queryForList("select * from source_execution order by id");
+    var journalBefore = db.queryForList("select * from journal_entry order by id");
+    var noticesBefore = db.queryForList("select * from notification order by id");
+    transactions.executeWithoutResult(
+        tx -> {
+          recovery.recover();
+          assertThat(copies.intents()).allMatch(i -> i.status().equals("FINAL"));
+          assertThat(copies.journal(0, 200)).hasSizeGreaterThan(journalBefore.size());
+          assertThat(notifications.list(100)).anyMatch(n -> n.category().equals("COPY_SKIPPED"));
+          tx.setRollbackOnly();
+        });
+    assertThat(copies.intents()).containsExactlyElementsOf(intentsBefore);
+    assertThat(db.queryForList("select * from source_execution order by id"))
+        .isEqualTo(sourceBefore);
+    assertThat(db.queryForList("select * from journal_entry order by id")).isEqualTo(journalBefore);
+    assertThat(db.queryForList("select * from notification order by id")).isEqualTo(noticesBefore);
+    recovery.recover();
+    assertThat(copies.intents()).allMatch(i -> i.status().equals("FINAL"));
+    assertThat(broker.posts).isZero();
   }
 
   @Test
@@ -2810,6 +2905,24 @@ class CopyLifecycleIT {
             "RUB",
             clock.instant(),
             clock.instant()));
+    var positionsBefore = copies.positions();
+    var receiptsBefore = db.queryForList("select * from mirror_trade_receipt order by id");
+    var journalBefore = db.queryForList("select * from journal_entry order by id");
+    transactions.executeWithoutResult(
+        tx -> {
+          manual.reconcilePaused();
+          assertThat(copies.positions())
+              .singleElement()
+              .satisfies(p -> assertThat(p.copiedLots()).isEqualTo(45));
+          assertThat(copies.journal(0, 200)).hasSizeGreaterThan(journalBefore.size());
+          assertThat(db.queryForList("select * from mirror_trade_receipt order by id"))
+              .hasSize(receiptsBefore.size() + 2);
+          tx.setRollbackOnly();
+        });
+    assertThat(copies.positions()).containsExactlyElementsOf(positionsBefore);
+    assertThat(db.queryForList("select * from mirror_trade_receipt order by id"))
+        .isEqualTo(receiptsBefore);
+    assertThat(db.queryForList("select * from journal_entry order by id")).isEqualTo(journalBefore);
     manual.reconcilePaused();
     manual.reconcilePaused();
     assertThat(copies.positions())

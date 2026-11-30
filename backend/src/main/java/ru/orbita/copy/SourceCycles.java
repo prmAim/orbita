@@ -9,11 +9,11 @@ public final class SourceCycles {
 
   static final class UnprovenHistory extends IllegalStateException {}
 
-  static Map<String, String> map(List<SourceExecutionEntity> events) {
+  static Map<String, String> map(List<SourceExecutionState> events) {
     var result = new HashMap<String, String>();
     BigDecimal balance = BigDecimal.ZERO;
     String cycle = null;
-    SourceExecutionEntity previous = null;
+    SourceExecutionState previous = null;
     for (var event : events) {
       if (previous != null
           && event.executedAt.equals(previous.executedAt)

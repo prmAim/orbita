@@ -6,7 +6,6 @@ import java.time.*;
 import java.util.*;
 import java.util.function.Supplier;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -17,8 +16,9 @@ import ru.orbita.control.PersistenceBoundary;
 /** Persistent display-only account projections. No trading entities or commands are mutated. */
 @Service
 public class AccountReadService {
-  private final AccountReadStore store;
-  private final JdbcTemplate db;
+  private final AccountReadRepository store;
+  private final AccountLedgerRepository ledger;
+  private final AccountDocumentCodec codec;
   private final TransactionTemplate tx;
   private final ObjectProvider<BrokerGateway> gateways;
   private volatile String account;
@@ -26,14 +26,16 @@ public class AccountReadService {
   private final Clock clock;
 
   public AccountReadService(
-      AccountReadStore store,
-      JdbcTemplate db,
+      AccountReadRepository store,
+      AccountLedgerRepository ledger,
+      AccountDocumentCodec codec,
       PlatformTransactionManager manager,
       ObjectProvider<BrokerGateway> gateways,
       OrbitaProperties properties,
       Clock clock) {
     this.store = store;
-    this.db = db;
+    this.ledger = ledger;
+    this.codec = codec;
     this.tx = new TransactionTemplate(manager);
     this.gateways = gateways;
     this.account =
@@ -67,15 +69,7 @@ public class AccountReadService {
           });
       return;
     }
-    var retained =
-        db.query(
-            "select id from account_read_document where account_id=? and kind='BANK_ORDER' and coalesce(payload->>'status','UNKNOWN') not in ('FILLED','CANCELLED','REJECTED')",
-            (rs, n) -> rs.getString(1),
-            account);
-    retained.addAll(
-        db.query(
-            "select broker_order_id from copy_intent where broker_order_id is not null and status in ('SEND_STARTED','ACTIVE','UNKNOWN','CANCEL_STARTED')",
-            (rs, n) -> rs.getString(1)));
+    var retained = store.retainedOrderIds(account);
     var through = clock.instant();
     var from = through.minusSeconds(86400);
     AccountRead.Holdings holdings;
@@ -174,7 +168,7 @@ public class AccountReadService {
   private void ingestOrders(AccountRead.Snapshot<AccountRead.Order> snapshot) {
     var old = new HashMap<String, AccountRead.Order>();
     for (var d : store.documents(account, "BANK_ORDER"))
-      old.put(d.id(), store.convert(d.data(), AccountRead.Order.class));
+      old.put(d.id(), codec.convert(d.data(), AccountRead.Order.class));
     for (var order : snapshot.items()) {
       var previous = old.get(order.brokerOrderId());
       if (previous != null
@@ -243,7 +237,7 @@ public class AccountReadService {
             .filter(d -> d.id().equals(incoming.currency()))
             .findFirst()
             .orElse(null);
-    var old = previous == null ? null : store.convert(previous.data(), AccountRead.Cash.class);
+    var old = previous == null ? null : codec.convert(previous.data(), AccountRead.Cash.class);
     boolean coherent = coherentCash(incoming);
     if (old != null
         && old.bankAt() != null
@@ -257,7 +251,7 @@ public class AccountReadService {
             .orElse(null);
     if (incoming.bankAt() != null && !coherent) {
       if (pending != null) {
-        var seen = store.convert(pending.data(), AccountRead.Cash.class);
+        var seen = codec.convert(pending.data(), AccountRead.Cash.class);
         if (seen.bankAt() != null && !incoming.bankAt().isAfter(seen.bankAt())) return false;
       }
       store.save(account, "CASH_PARTIAL", incoming.currency(), incoming, at, true);
@@ -281,7 +275,7 @@ public class AccountReadService {
     }
     store.save(account, "CASH", incoming.currency(), value, at, true);
     if (coherent && pending != null) {
-      var seen = store.convert(pending.data(), AccountRead.Cash.class);
+      var seen = codec.convert(pending.data(), AccountRead.Cash.class);
       if (seen.bankAt() == null || !seen.bankAt().isAfter(incoming.bankAt()))
         store.hide(account, "CASH_PARTIAL", incoming.currency());
     }
@@ -354,26 +348,19 @@ public class AccountReadService {
         _ -> {
           store.lock(account);
           project(false);
+          var entry = ledger.journal(id).orElseThrow(NoSuchElementException::new);
           Map<String, Object> row =
-              db
-                  .query(
-                      "select * from journal_entry where id=?",
-                      (rs, n) ->
-                          fields(
-                              "id",
-                              rs.getLong("id"),
-                              "occurredAt",
-                              rs.getTimestamp("occurred_at").toInstant(),
-                              "category",
-                              rs.getString("category"),
-                              "instrument",
-                              rs.getString("instrument"),
-                              "detail",
-                              rs.getString("detail")),
-                      id)
-                  .stream()
-                  .findFirst()
-                  .orElseThrow(NoSuchElementException::new);
+              fields(
+                  "id",
+                  entry.id(),
+                  "occurredAt",
+                  entry.occurredAt(),
+                  "category",
+                  entry.category(),
+                  "instrument",
+                  entry.instrument(),
+                  "detail",
+                  entry.detail());
           var operations = store.relatedOperations(account, "JOURNAL", Long.toString(id));
           row.put(
               "operationIds", operations.stream().map(operation -> operation.get("id")).toList());
@@ -394,11 +381,11 @@ public class AccountReadService {
   }
 
   private List<Map<String, Object>> cashViews() {
-    var partials = new HashMap<String, AccountReadStore.Document>();
+    var partials = new HashMap<String, AccountReadRepository.Document>();
     for (var partial : store.documents(account, "CASH_PARTIAL"))
       if (partial.current()) partials.put(partial.id(), partial);
     return store.documents(account, "CASH").stream()
-        .filter(AccountReadStore.Document::current)
+        .filter(AccountReadRepository.Document::current)
         .map(
             d -> {
               var row = new LinkedHashMap<>(d.data());
@@ -423,7 +410,7 @@ public class AccountReadService {
               row.put(
                   "freshness",
                   partial != null
-                          || !coherentCash(store.convert(d.data(), AccountRead.Cash.class))
+                          || !coherentCash(codec.convert(d.data(), AccountRead.Cash.class))
                           || bankAt == null
                       ? "UNCONFIRMED"
                       : Instant.parse(bankAt.toString()).plusSeconds(30).isBefore(clock.instant())
@@ -436,31 +423,12 @@ public class AccountReadService {
   }
 
   private void project(boolean forced) {
-    String revision =
-        db.queryForObject(
-            """
-   select md5(concat(
-    (select coalesce(jsonb_agg(to_jsonb(t) order by id)::text,'') from copy_intent t),
-    (select coalesce(jsonb_agg(to_jsonb(t) order by id)::text,'') from source_execution t),
-    (select coalesce(jsonb_agg(to_jsonb(t) order by instrument_id)::text,'') from instrument_state t),
-    (select coalesce(jsonb_agg(to_jsonb(t) order by instrument_id)::text,'') from mirror_position t),
-    (select coalesce(jsonb_agg(to_jsonb(t) order by id)::text,'') from broker_fill t),
-    (select coalesce(jsonb_agg(to_jsonb(t) order by id)::text,'') from mirror_trade_receipt t),
-    (select coalesce(max(id)::text,'') from journal_entry)))
-   """,
-            String.class);
-    var previous =
-        db.query(
-            "select local_revision from account_read_revision where account_id=?",
-            (rs, n) -> rs.getString(1),
-            account);
-    if (!forced && !previous.isEmpty() && previous.getFirst().equals(revision)) return;
-    var builder = new AccountProjection(store, db, account, clock);
+    String revision = ledger.localRevision();
+    var previous = store.revision(account);
+    if (!forced && previous.isPresent() && previous.get().equals(revision)) return;
+    var builder = new AccountProjection(store, ledger, codec, account, clock);
     builder.rebuild();
-    db.update(
-        "insert into account_read_revision values(?,?) on conflict(account_id) do update set local_revision=excluded.local_revision",
-        account,
-        revision);
+    store.saveRevision(account, revision);
   }
 
   private <T> T transaction(
@@ -484,10 +452,7 @@ public class AccountReadService {
 
   private void resolveAccount() {
     if (configuredAccount) return;
-    var saved =
-        db.query(
-            "select distinct account_id from (select account_id from account_read_document union select account_id from account_read_freshness) a where account_id<>'unconfigured' order by account_id",
-            (rs, n) -> rs.getString(1));
+    var saved = store.savedAccounts();
     if (saved.size() > 1)
       throw new IllegalStateException(
           "Several persisted read accounts; configure the expected mirror account");
@@ -495,9 +460,7 @@ public class AccountReadService {
   }
 
   public static LinkedHashMap<String, Object> fields(Object... pairs) {
-    var result = new LinkedHashMap<String, Object>();
-    for (int i = 0; i < pairs.length; i += 2) result.put((String) pairs[i], pairs[i + 1]);
-    return result;
+    return AccountDocumentCodec.fields(pairs);
   }
 
   static String str(Object value) {

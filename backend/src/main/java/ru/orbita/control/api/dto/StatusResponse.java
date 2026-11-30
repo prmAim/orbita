@@ -1,11 +1,11 @@
-package ru.orbita.web;
+package ru.orbita.control.api.dto;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 import ru.orbita.control.ControlService;
 
 /** Decimal strings preserve the saved coefficient and RUB limit through JavaScript JSON parsing. */
-record StatusResponse(
+public record StatusResponse(
     String mode,
     String coefficient,
     Instant observationBoundary,
@@ -19,7 +19,7 @@ record StatusResponse(
     String ratioNumerator,
     String ratioDenominator,
     int failedAttempts) {
-  static StatusResponse from(ControlService.Status status) {
+  public static StatusResponse from(ControlService.Status status) {
     return new StatusResponse(
         status.mode(),
         decimal(status.coefficient()),
@@ -36,7 +36,7 @@ record StatusResponse(
         status.failedAttempts());
   }
 
-  static String decimal(BigDecimal value) {
+  public static String decimal(BigDecimal value) {
     return value == null ? null : value.stripTrailingZeros().toPlainString();
   }
 }
