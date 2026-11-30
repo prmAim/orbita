@@ -329,43 +329,47 @@ class CapitalTimingIT {
     var commitAnnotation = new CountDownLatch(1);
     telegram.sendStarted = new CountDownLatch(1);
     telegram.allowSend = new CountDownLatch(1);
-    var delivery = CompletableFuture.runAsync(notifications::deliverDue);
-    CompletableFuture<Void> annotation = null;
-    try {
-      assertThat(telegram.sendStarted.await(5, TimeUnit.SECONDS)).isTrue();
-      annotation =
-          CompletableFuture.runAsync(
-              () ->
-                  transactions.executeWithoutResult(
-                      _ -> {
-                        assertThat(notifications.annotateUndelivered(id, recoveredAt, recoveryText))
-                            .isTrue();
-                        notifications.publish(
-                            "RECALCULATION_RECOVERED", null, recoveredAt, recoveryText);
-                        annotationStarted.countDown();
-                        await(commitAnnotation);
-                      }));
-      assertThat(annotationStarted.await(5, TimeUnit.SECONDS)).isTrue();
-      telegram.allowSend.countDown();
-      awaitBlockedCompletionQuery();
-      commitAnnotation.countDown();
-      annotation.join();
-      delivery.join();
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var delivery = CompletableFuture.runAsync(notifications::deliverDue, workers);
+      CompletableFuture<Void> annotation = null;
+      try {
+        assertThat(telegram.sendStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        annotation =
+            CompletableFuture.runAsync(
+                () ->
+                    transactions.executeWithoutResult(
+                        _ -> {
+                          assertThat(
+                                  notifications.annotateUndelivered(id, recoveredAt, recoveryText))
+                              .isTrue();
+                          notifications.publish(
+                              "RECALCULATION_RECOVERED", null, recoveredAt, recoveryText);
+                          annotationStarted.countDown();
+                          await(commitAnnotation);
+                        }),
+                workers);
+        assertThat(annotationStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        telegram.allowSend.countDown();
+        awaitBlockedCompletionQuery();
+        commitAnnotation.countDown();
+        annotation.join();
+        delivery.join();
 
-      var pending = notifications.get(id);
-      assertThat(pending.status()).isEqualTo("PENDING");
-      assertThat(pending.text()).contains(recoveryText, id.toString());
-      assertThat(pending.nextAttemptAt()).isEqualTo(clock.instant());
-      notifications.deliverDue();
-      assertThat(notifications.get(id).status()).isEqualTo("DELIVERED");
-      assertThat(telegram.messages).hasSize(2);
-      assertThat(telegram.messages.get(0)).contains("simulator unavailable");
-      assertThat(telegram.messages.get(1)).contains(recoveryText, id.toString());
-    } finally {
-      telegram.allowSend.countDown();
-      commitAnnotation.countDown();
-      if (annotation != null) annotation.join();
-      delivery.join();
+        var pending = notifications.get(id);
+        assertThat(pending.status()).isEqualTo("PENDING");
+        assertThat(pending.text()).contains(recoveryText, id.toString());
+        assertThat(pending.nextAttemptAt()).isEqualTo(clock.instant());
+        notifications.deliverDue();
+        assertThat(notifications.get(id).status()).isEqualTo("DELIVERED");
+        assertThat(telegram.messages).hasSize(2);
+        assertThat(telegram.messages.get(0)).contains("simulator unavailable");
+        assertThat(telegram.messages.get(1)).contains(recoveryText, id.toString());
+      } finally {
+        telegram.allowSend.countDown();
+        commitAnnotation.countDown();
+        if (annotation != null) annotation.join();
+        delivery.join();
+      }
     }
   }
 
