@@ -3,6 +3,11 @@
 Пакеты сохраняют предметную структуру; слой определяется назначением класса,
 а не переносом всего приложения в общие каталоги controller/service/repository.
 Решение — [ADR-0003](../adr/0003-deployment-and-application-boundaries.md).
+Границы обязательны для будущих изменений согласно разделу «Обязательность
+и порядок изменения» ADR. Требования связаны со
+[спецификацией #10](https://github.com/prmAim/orbita/issues/10),
+[Issue #59](https://github.com/prmAim/orbita/issues/59) и
+[PR #58](https://github.com/prmAim/orbita/pull/58).
 
 ## Автоматические ограничения
 
