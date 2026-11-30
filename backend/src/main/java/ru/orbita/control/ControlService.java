@@ -19,7 +19,6 @@ import ru.orbita.notifications.NotificationService;
  */
 @Service
 public class ControlService {
-  private static final ZoneId MOSCOW = ZoneId.of("Europe/Moscow");
   private final ControlRepository repository;
   private final TransactionTemplate tx;
   private final Clock clock;
