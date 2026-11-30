@@ -3683,6 +3683,41 @@ class CopyLifecycleIT {
   }
 
   @Test
+  void ambiguousExecutionsKeepOnlyTheirInstrumentWaitingWhileAnotherIsSentOnce() {
+    runningAtFive();
+    clock.now = clock.now.plusSeconds(1);
+    var sameTime = clock.instant();
+    copies.accept(source("a-buy", "instrument-a", Side.BUY, 2, sameTime));
+    copies.accept(source("a-sell", "instrument-a", Side.SELL, 1, sameTime));
+    recovery.recover();
+    assertAmbiguousInstrumentIsWaiting();
+    assertThat(broker.sentRequests).isEmpty();
+
+    clock.now = clock.now.plusSeconds(1);
+    copies.accept(source("b-buy", "instrument-b", Side.BUY, 1, clock.instant()));
+    trading.dispatchReady();
+    trading.dispatchReady();
+
+    assertAmbiguousInstrumentIsWaiting();
+    assertThat(broker.sentRequests)
+        .extracting(request -> request.instrumentId())
+        .containsExactly("instrument-b");
+    assertThat(broker.posts).isEqualTo(1);
+  }
+
+  private void assertAmbiguousInstrumentIsWaiting() {
+    assertThat(control.instruments())
+        .filteredOn(instrument -> instrument.instrumentId().equals("instrument-a"))
+        .singleElement()
+        .satisfies(
+            instrument -> {
+              assertThat(instrument.waiting()).isTrue();
+              assertThat(instrument.paused()).isFalse();
+              assertThat(instrument.reason()).contains("Не доказан порядок");
+            });
+  }
+
+  @Test
   void equalSeventyTwoLotsDoNotProveOrderButProvenOrderClearsOnlyWaitAndSeventyFiveStillPauses() {
     runningAtFive();
     broker.mirrorCapital = new BigDecimal("720000");
