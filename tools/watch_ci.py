@@ -31,55 +31,37 @@ def stage(run):
 
 def watch(sha, event, branch, interval, timeout):
     deadline = time.monotonic() + timeout
-    ids = {}
     states = {}
-    completed = {}
+    run_ids = {}
+    filters = ["--branch", branch] if branch else []
     while True:
+        conclusions = {}
         for workflow in WORKFLOWS:
-            if workflow in completed:
-                continue
-            if workflow not in ids:
-                filters = ["--branch", branch] if branch else []
+            if workflow not in run_ids:
                 runs = gh(
-                    "list",
-                    "--workflow",
-                    workflow,
-                    "--commit",
-                    sha,
-                    "--event",
-                    event,
-                    *filters,
-                    "--limit",
-                    "2",
-                    "--json",
-                    "databaseId,headSha",
+                    "list", "--workflow", workflow, "--commit", sha, "--event", event,
+                    *filters, "--limit", "2", "--json", "databaseId,headSha",
                 )
                 if len(runs) > 1:
-                    raise ValueError(
-                        f"ambiguous runs for {workflow} at {sha}, specify --branch"
-                    )
-                if runs and runs[0]["headSha"] == sha:
-                    ids[workflow] = str(runs[0]["databaseId"])
-            if workflow in ids:
-                run = gh(
-                    "view",
-                    ids[workflow],
-                    "--json",
-                    "headSha,event,status,conclusion,jobs,url",
-                )
+                    raise ValueError(f"ambiguous runs for {workflow} at {sha}, specify --branch")
+                if runs:
+                    if runs[0]["headSha"] != sha:
+                        raise ValueError("run identity changed")
+                    run_ids[workflow] = str(runs[0]["databaseId"])
+            current = "waiting for run"
+            if workflow in run_ids:
+                run = gh("view", run_ids[workflow], "--json", "headSha,event,status,conclusion,jobs,url")
                 if (run["headSha"], run["event"]) != (sha, event):
                     raise ValueError("run identity changed")
                 current = stage(run)
                 if run["status"] == "completed":
-                    completed[workflow] = run["conclusion"]
                     current += " " + run["url"]
-            else:
-                current = "waiting for run"
+                    conclusions[workflow] = run["conclusion"]
             if states.get(workflow) != current:
                 print(f"{workflow}: {current}", flush=True)
                 states[workflow] = current
-        if len(completed) == len(WORKFLOWS):
-            return int(any(status != "success" for status in completed.values()))
+        if len(conclusions) == len(WORKFLOWS):
+            return int(any(result != "success" for result in conclusions.values()))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"CI did not finish for {sha} ({event})")
@@ -105,7 +87,7 @@ def main():
     print(f"{REPO} {args.event} {args.sha}", flush=True)
     try:
         return watch(args.sha.lower(), args.event, branch, args.interval, args.timeout)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError, TimeoutError) as error:
         print(str(error), file=sys.stderr)
         return 1
 
