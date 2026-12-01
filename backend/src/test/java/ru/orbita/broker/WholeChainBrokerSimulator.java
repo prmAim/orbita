@@ -410,7 +410,7 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
   private BigDecimal cashTotal(String account) {
     return capitals
         .get(account)
-        .subtract(securitiesValue(account))
+        .subtract(holdingsValue(account))
         .subtract(cashEnabled ? new BigDecimal("500") : BigDecimal.ZERO);
   }
 
@@ -681,7 +681,7 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
                 Status.NOT_FOUND.withDescription("Synthetic instrument only").asRuntimeException());
   }
 
-  private BigDecimal securitiesValue(String account) {
+  private BigDecimal holdingsValue(String account) {
     return instruments.stream()
         .map(s -> s.price().multiply(BigDecimal.valueOf(pieces(s.id(), position(account, s.id())))))
         .reduce(BigDecimal.ZERO, BigDecimal::add);
@@ -825,7 +825,9 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
       public void getPortfolio(PortfolioRequest request, StreamObserver<PortfolioResponse> out) {
         synchronized (WholeChainBrokerSimulator.this) {
           checkAccount(request.getAccountId());
-          BigDecimal shares = securitiesValue(request.getAccountId());
+          boolean currencyOnly = instruments.equals(List.of(CNY_RUB));
+          BigDecimal shares =
+              currencyOnly ? BigDecimal.ZERO : holdingsValue(request.getAccountId());
           var portfolio =
               PortfolioResponse.newBuilder()
                   .setAccountId(request.getAccountId())
@@ -853,15 +855,18 @@ public final class WholeChainBrokerSimulator implements AutoCloseable {
         synchronized (WholeChainBrokerSimulator.this) {
           checkAccount(request.getAccountId());
           var result = PositionsResponse.newBuilder().setAccountId(request.getAccountId());
+          if (cashEnabled || instruments.contains(CNY_RUB))
+            result.addMoney(money(cashTotal(request.getAccountId())));
           if (cashEnabled)
             result
-                .addMoney(money(cashTotal(request.getAccountId())))
                 .addBlocked(money(new BigDecimal("100")))
                 .addMoney(currencyMoney("usd", new BigDecimal("5")))
                 .addBlocked(currencyMoney("usd", BigDecimal.ONE));
           for (var security : instruments) {
             long pieces = pieces(security.id(), position(request.getAccountId(), security.id()));
-            if (pieces != 0)
+            if (security.equals(CNY_RUB)) {
+              result.addMoney(currencyMoney("cny", BigDecimal.valueOf(pieces)));
+            } else if (pieces != 0)
               result.addSecurities(
                   PositionsSecurities.newBuilder()
                       .setInstrumentUid(security.id())

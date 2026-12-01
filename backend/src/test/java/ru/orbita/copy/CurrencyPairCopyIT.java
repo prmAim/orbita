@@ -13,6 +13,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import ru.orbita.broker.BrokerGateway;
 import ru.orbita.broker.BrokerGateway.Side;
 import ru.orbita.broker.SourceFeedLifecycle;
 import ru.orbita.broker.WholeChainBrokerSimulator;
@@ -58,6 +59,18 @@ class CurrencyPairCopyIT {
               () ->
                   app.getBean(CopyService.class).intents().stream()
                       .anyMatch(i -> "FINAL".equals(i.status())));
+          assertThat(
+                  app.getBean(BrokerGateway.class)
+                      .positions(WholeChainBrokerSimulator.MIRROR)
+                      .positions())
+              .filteredOn(position -> position.instrumentId().equals(CNY_RUB.id()))
+              .singleElement()
+              .satisfies(
+                  position -> {
+                    assertThat(position.totalPieces()).isEqualByComparingTo("1");
+                    assertThat(position.availabilityQualified()).isFalse();
+                    assertThat(position.availablePieces()).isNull();
+                  });
         }
         int priorPosts = bank.calls("PostOrder").size();
         copyExecution(app, bank, clock, "measured", side);
