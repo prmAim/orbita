@@ -39,18 +39,35 @@ def watch(sha, event, branch, interval, timeout):
         for workflow in WORKFLOWS:
             if workflow not in run_ids:
                 runs = gh(
-                    "list", "--workflow", workflow, "--commit", sha, "--event", event,
-                    *filters, "--limit", "2", "--json", "databaseId,headSha",
+                    "list",
+                    "--workflow",
+                    workflow,
+                    "--commit",
+                    sha,
+                    "--event",
+                    event,
+                    *filters,
+                    "--limit",
+                    "2",
+                    "--json",
+                    "databaseId,headSha",
                 )
                 if len(runs) > 1:
-                    raise ValueError(f"ambiguous runs for {workflow} at {sha}, specify --branch")
+                    raise ValueError(
+                        f"ambiguous runs for {workflow} at {sha}, specify --branch"
+                    )
                 if runs:
                     if runs[0]["headSha"] != sha:
                         raise ValueError("run identity changed")
                     run_ids[workflow] = str(runs[0]["databaseId"])
             current = "waiting for run"
             if workflow in run_ids:
-                run = gh("view", run_ids[workflow], "--json", "headSha,event,status,conclusion,jobs,url")
+                run = gh(
+                    "view",
+                    run_ids[workflow],
+                    "--json",
+                    "headSha,event,status,conclusion,jobs,url",
+                )
                 if (run["headSha"], run["event"]) != (sha, event):
                     raise ValueError("run identity changed")
                 current = stage(run)
