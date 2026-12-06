@@ -348,10 +348,11 @@ class WatchCiTests(unittest.TestCase):
 
         with (
             patch.object(watch_ci, "gh", side_effect=gh),
+            patch.object(watch_ci.time, "monotonic", return_value=1000.0),
             patch.object(watch_ci.time, "sleep") as sleep,
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.assertEqual(1, watch_ci.watch(sha, "push", "main", 30, 100))
-        self.assertEqual(1, sleep.call_count)
+        sleep.assert_called_once_with(30)
         self.assertEqual(listed, ["java.yml", "ci.yml"])
         self.assertEqual(viewed, ["17", "29", "17", "29"])
