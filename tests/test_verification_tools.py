@@ -117,9 +117,7 @@ class TargetResultsTests(unittest.TestCase):
         directory = self.run / "targets/surefire-reports"
         directory.mkdir(parents=True)
         (directory / "TEST-Conflict.xml").write_text(
-            '<testsuite name="example.Conflict" tests="2" errors="0" failures="1" skipped="1">'
-            '<testcase name="conflict"><failure/><skipped/></testcase>'
-            '<testcase name="clean"/></testsuite>',
+            '<testsuite name="example.Conflict" tests="2" errors="0" failures="1" skipped="1"><testcase name="conflict"><failure/><skipped/></testcase><testcase name="clean"/></testsuite>',
             encoding="utf-8",
         )
         self.assertEqual("REPORT_ERROR", self.stage(["Conflict"])["outcome"])
@@ -160,19 +158,7 @@ class CiScopeTests(unittest.TestCase):
             reports.mkdir(parents=True)
             (reports / "existing file.md").write_text("# Linked\n", encoding="utf-8")
             (reports / "test.md").write_text(
-                "# Report\n\n"
-                '[titled](missing-title.md "link title")\n'
-                "[angle](<missing with spaces.md>)\n"
-                "[existing](<existing file.md>)\n"
-                '[remote](https://example.invalid/missing.md "remote")\n'
-                "[fragment](#missing)\n"
-                "`[inline example](missing-inline.md)`\n"
-                "```markdown\n"
-                "[block example](missing-block.md)\n"
-                "[block reference]: missing-block-reference.md\n"
-                "```\n"
-                "[named][missing]\n"
-                '[missing]: missing-reference.md "reference title"\n',
+                '# Report\n\n[titled](missing-title.md "link title")\n[angle](<missing with spaces.md>)\n[existing](<existing file.md>)\n[remote](https://example.invalid/missing.md "remote")\n[fragment](#missing)\n`[inline example](missing-inline.md)`\n```markdown\n[block example](missing-block.md)\n[block reference]: missing-block-reference.md\n```\n[named][missing]\n[missing]: missing-reference.md "reference title"\n',
                 encoding="utf-8",
             )
             self.assertEqual(
@@ -313,7 +299,16 @@ class WatchCiTests(unittest.TestCase):
             }
 
         found = [{"headSha": sha, "databaseId": 1}]
-        responses = [found, pending, [], pending, found, end("success"), end("failure")]
+        responses = [
+            found,
+            pending,
+            [],
+            pending,
+            found,
+            end("success"),
+            end("failure"),
+            end("success"),
+        ]
         with (
             patch.object(watch_ci, "gh", side_effect=responses),
             patch.object(watch_ci.time, "sleep"),
@@ -323,3 +318,71 @@ class WatchCiTests(unittest.TestCase):
         self.assertEqual(1, out.getvalue().count("compile"))
         self.assertIn("ci.yml: success run-url", out.getvalue())
         self.assertIn("java.yml: failure run-url", out.getvalue())
+
+    def test_refreshes_pinned_workflows_and_fails_if_latest_attempt_fails(self):
+        sha = "a" * 40
+        listed, viewed = [], []
+        outcomes = {"17": iter(["success", "failure"]), "29": iter([None, "success"])}
+
+        def gh(action, *args):
+            if action == "list":
+                workflow = args[args.index("--workflow") + 1]
+                listed.append(workflow)
+                return [
+                    {
+                        "headSha": sha,
+                        "databaseId": {"java.yml": 17, "ci.yml": 29}[workflow],
+                    }
+                ]
+            self.assertEqual(action, "view")
+            viewed.append(args[0])
+            outcome = next(outcomes[args[0]])
+            return {
+                "headSha": sha,
+                "event": "push",
+                "jobs": [],
+                "url": "fixture",
+                "status": "completed" if outcome else "in_progress",
+                "conclusion": outcome,
+            }
+
+        with (
+            patch.object(watch_ci, "gh", side_effect=gh),
+            patch.object(watch_ci.time, "monotonic", return_value=1000.0),
+            patch.object(watch_ci.time, "sleep") as sleep,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(1, watch_ci.watch(sha, "push", "main", 30, 100))
+        sleep.assert_called_once_with(30)
+        self.assertEqual(listed, ["java.yml", "ci.yml"])
+        self.assertEqual(viewed, ["17", "29", "17", "29"])
+
+    def test_returns_zero_when_both_current_workflow_results_are_successful(self):
+        sha = "a" * 40
+        success = dict(
+            headSha=sha,
+            event="push",
+            jobs=[],
+            url="fixture",
+            status="completed",
+            conclusion="success",
+        )
+        pending = dict(success, status="in_progress", conclusion=None)
+        responses = [
+            [{"headSha": sha, "databaseId": 17}],
+            success,
+            [{"headSha": sha, "databaseId": 29}],
+            pending,
+            success,
+            success,
+        ]
+        with (
+            patch.object(watch_ci, "gh", side_effect=responses) as gh,
+            patch.object(watch_ci.time, "monotonic", return_value=1000.0),
+            patch.object(watch_ci.time, "sleep") as sleep,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(0, watch_ci.watch(sha, "push", "main", 30, 100))
+        sleep.assert_called_once_with(30)
+        views = [call.args[1] for call in gh.call_args_list if call.args[0] == "view"]
+        self.assertEqual(views, ["17", "29", "17", "29"])
