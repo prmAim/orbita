@@ -356,3 +356,33 @@ class WatchCiTests(unittest.TestCase):
         sleep.assert_called_once_with(30)
         self.assertEqual(listed, ["java.yml", "ci.yml"])
         self.assertEqual(viewed, ["17", "29", "17", "29"])
+
+    def test_returns_zero_when_both_current_workflow_results_are_successful(self):
+        sha = "a" * 40
+        success = dict(
+            headSha=sha,
+            event="push",
+            jobs=[],
+            url="fixture",
+            status="completed",
+            conclusion="success",
+        )
+        pending = dict(success, status="in_progress", conclusion=None)
+        responses = [
+            [{"headSha": sha, "databaseId": 17}],
+            success,
+            [{"headSha": sha, "databaseId": 29}],
+            pending,
+            success,
+            success,
+        ]
+        with (
+            patch.object(watch_ci, "gh", side_effect=responses) as gh,
+            patch.object(watch_ci.time, "monotonic", return_value=1000.0),
+            patch.object(watch_ci.time, "sleep") as sleep,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(0, watch_ci.watch(sha, "push", "main", 30, 100))
+        sleep.assert_called_once_with(30)
+        views = [call.args[1] for call in gh.call_args_list if call.args[0] == "view"]
+        self.assertEqual(views, ["17", "29", "17", "29"])
